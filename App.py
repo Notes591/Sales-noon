@@ -15013,7 +15013,7 @@ if st.session_state["nav_page"] == "tab14":
                     """جدول SKUs المنصة (مرتب بالمبيعات) — الضغط على صف بيفتح تفاصيله تحت. بيرجّع أرقام الصفوف المختارة."""
                     _df = pd.DataFrame([{
                         "📷": (x.get("img") or None), "المعرّف": x["id"], "🔗": (x.get("link") or None), "أمس": x["y"], f"{sales_display_days} أيام": x["tot"], "شهري": x["mon"],
-                        "مخزون": x["stock"], "سعر البيع": x["price"]} for x in rows])
+                        "سعر البيع": x["price"]} for x in rows])
                     _vis = ["🔗", "📷", "المعرّف"] + [c for c in (st.session_state.get("t14_cols_sel") or _T14_COLS) if c in _T14_COLS]
                     if plat == "noon" and not SALES_ONLY:
                         try:
@@ -15023,7 +15023,7 @@ if st.session_state["nav_page"] == "tab14":
                             pass
                     _df = _df[_vis]
                     # عرض ثابت ومضغوط: المعرّف مقفول على عرض صغير (الاسم الكامل جوه التفاصيل) وباقي الأعمدة ضيقة
-                    _wpx = {"📷": 36, "🔗": 34, "المعرّف": 64, "أمس": 42, f"{sales_display_days} أيام": 52, "شهري": 48, "مخزون": 60,
+                    _wpx = {"📷": 36, "🔗": 34, "المعرّف": 64, "أمس": 42, f"{sales_display_days} أيام": 52, "شهري": 48,
                             "سعر البيع": 54, "عمولة": 58, "توصيل": 46, "صافي": 52, "🎯": 30}
                     def _cfg(px):
                         _c = {"المعرّف": st.column_config.TextColumn(width=px["المعرّف"])}
@@ -15173,7 +15173,7 @@ if st.session_state["nav_page"] == "tab14":
                             _t14_channel_part(r_, "TY", True, part=_pt)
 
                 # ══ إخفاء/إظهار أعمدة الجداول — محفوظ في الإعدادات (مبيرجعش لما تفتح وتقفل) ══
-                _T14_COLS = ["أمس", f"{sales_display_days} أيام", "شهري", "مخزون", "سعر البيع"]
+                _T14_COLS = ["أمس", f"{sales_display_days} أيام", "شهري", "سعر البيع"]
                 _hid_saved = {x for x in str(load_settings().get("t14_hidden_cols", "")).split("|") if x}
                 _ord_saved = [x for x in str(load_settings().get("t14_cols_order", "")).split("|") if x in _T14_COLS]
                 if "t14_cols_sel" not in st.session_state:
