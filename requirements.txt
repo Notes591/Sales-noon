@@ -1,6 +1,9 @@
 streamlit
-pandas
 gspread
 oauth2client
+pandas
 openpyxl
-Pillow
+xlsxwriter
+psycopg2-binary
+requests
+pillow
