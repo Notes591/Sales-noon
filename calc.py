@@ -55,7 +55,8 @@ def _build_tacweed_bundle(raw):
             sku_up = str(sku_raw).strip().upper()
             code = str(col(row, "Code01", "code01", "Code 01")).strip()
             cost = _f2_or_none(col(row, "Cost", "cost", "التكلفة", "تكلفة"))
-            data_map[sku_up] = {"code": code, "cost": cost}
+            company = str(col(row, "Company", "company", "الشركة", "المجموعة")).strip()
+            data_map[sku_up] = {"code": code, "cost": cost, "company": company}
             if code:
                 code_map[sku_up] = code
             if cost is not None:
@@ -123,11 +124,28 @@ def get_base_price(sku_up, live_map, fallback_price=None):
         return live_info["price"], True
     return fallback_price, False
 
-def compute_net_price_after_fees(price, com_info):
+NOON_VAT = 1.15      # ضريبة القيمة المضافة 15% — دفتر نون بيعرض العمولة والتوصيل شاملينها
+
+
+def noon_ex_vat(ci, vat=NOON_VAT):
+    """نسخة من بيانات عمولة/توصيل نون (COM_API) **بدون الضريبة**: نسبة العمولة والتوصيل ÷ 1.15
+    (مثال: 17.25% ← 15%، و43.7 ← 38). القيم الفاضية (None) بتفضل زي ما هي."""
+    if not ci:
+        return ci
+    out = dict(ci)
+    for k in ("delivery", "commission_pct", "delivery_fbn", "commission_pct_fbn", "delivery_fbb", "commission_pct_fbb"):
+        v = out.get(k)
+        if v is not None:
+            out[k] = v / vat
+    return out
+
+
+def compute_net_price_after_fees(price, com_info, ex_vat=False):
     """يحسب صافي سعر البيع بعد خصم العمولة ومصاريف التوصيل، وبعدها بعد خصم 15% ضريبة.
     | Computes the net selling price after commission + delivery fees, then after 15% VAT.
     مصاريف التوصيل متوقع تكون رقم سالب في الشيت (زي -30) فبنضيفها مباشرة.
     Delivery is expected to be a negative number in the sheet (e.g. -30), so we add it directly.
+    ex_vat=True (نون): العمولة والتوصيل في com_info بدون ضريبة، فالصافي بعد الضريبة = السعر ÷ 1.15 − العمولة − التوصيل.
     بيرجع (الصافي بعد العمولة والتوصيل, الصافي بعد خصم الضريبة كمان) | Returns
     (net after commission+delivery, net after also removing 15% VAT)."""
     if price is None or not com_info:
@@ -136,6 +154,8 @@ def compute_net_price_after_fees(price, com_info):
     delivery = com_info.get("delivery", 0.0)
     commission_amount = price * commission_pct / 100.0
     net_after_fees = price - commission_amount + delivery
+    if ex_vat:
+        return net_after_fees, price / NOON_VAT - commission_amount + delivery
     net_after_tax = net_after_fees * 0.85  # خصم 15% ضريبة القيمة المضافة | remove 15% VAT
     return net_after_fees, net_after_tax
 
@@ -453,7 +473,7 @@ def _ty_num(v):
         return 0.0
 
 def _build_ty_products(raw):
-    by_cid, img, name = {}, {}, {}
+    by_cid, img, name, url = {}, {}, {}, {}
     for row in (raw or [])[1:]:
         if len(row) < 2 or not str(row[0]).strip() or not str(row[1]).strip():
             continue
@@ -465,7 +485,9 @@ def _build_ty_products(raw):
             name[bc] = row[2]
         if len(row) > 3 and row[3] and bc not in img:
             img[bc] = row[3]
-    return {"by_cid": by_cid, "img": img, "name": name}
+        if len(row) > 13 and str(row[13]).strip().startswith("http") and bc not in url:     # عمود Product URL (من productUrl في الـ API)
+            url[bc] = str(row[13]).strip()
+    return {"by_cid": by_cid, "img": img, "name": name, "url": url}
 
 def build_warehouse_stockout_sku_lookup(rows):
     """يرجع dict: sku_up -> صف كود المستودع بتاعه، لاستخدام سريع (O(1)) جوه البادچات
@@ -726,7 +748,7 @@ CHINA_CONT_COLS = ["shipment_id","container_no","seal_no","container_type","ship
                    "warehouse_arrival_actual","container_status","last_known_location","tracking_url",
                    "gross_weight_kg","total_cbm","total_cartons","total_units","customs_status","delay_reason",
                    "last_updated_at","updated_by","record_key","row_state","days_to_eta","delay_days","final_destination"]
-CHINA_DATE_FIELDS = {"planned_etd","actual_etd","eta_port","eta_destination","last_updated_at","production_ready_date",
+CHINA_DATE_FIELDS = {"order_date","planned_etd","actual_etd","eta_port","eta_destination","last_updated_at","production_ready_date",
                      "actual_load_date","port_arrival_actual","warehouse_arrival_actual"}
 CHINA_SKIP_COLS = {"days_to_eta", "delay_days"}
 CHINA_STAGES = ["Factory Confirmed", "In Production", "Production Completed", "Ready to Ship", "Allocated to Container",
@@ -753,6 +775,7 @@ _CS_RANK = {code: i for i, (code, _) in enumerate(CHINA_STATUS)}
 _CS_LABEL = dict(CHINA_STATUS)
 _CS_LOOKUP = {}
 CHINA_FLAT_COLS = [
+ ("ORDER","order_date","تاريخ الطلبية",13,"d"),
  ("ORDER","internal_order_no","رقم الطلب الداخلي NO.xxx",14,"t"),("ORDER","po_no","رقم طلب المصنع PO",16,"t"),
  ("KEY","barcode","الباركود",16,"t"),("KEY","product_image","صورة المنتج (تلقائي من الباركود)",13,"g"),
  ("KEY","shipment_id","رقم الشحنة STxxxxx",13,"t"),("KEY","container_no","رقم الحاوية",15,"t"),
@@ -770,7 +793,7 @@ CHINA_FLAT_COLS = [
  ("CONTAINER","seal_no","رقم الختم",13,"t"),
  ("CONTAINER","container_type","نوع الحاوية",10,"g"),("CONTAINER","shipping_line","شركة الشحن",13,"g"),
  ("CONTAINER","vessel_name","اسم السفينة",18,"g"),("CONTAINER","voyage_no","رقم الرحلة",12,"t"),
- ("CONTAINER","bl_no","رقم B/L",18,"t"),("CONTAINER","port_of_loading","ميناء التحميل",13,"g"),
+ ("CONTAINER","bl_no","رقم B/L",18,"t"),("CONTAINER","actual_load_date","تاريخ التحميل",12,"d"),("CONTAINER","port_of_loading","ميناء التحميل",13,"g"),
  ("CONTAINER","destination_port","ميناء الوصول",13,"g"),("CONTAINER","actual_etd","ETD الفعلي",12,"d"),
  ("CONTAINER","eta_port","ETA الميناء",12,"d"),("CONTAINER","port_arrival_actual","وصول فعلي للميناء",13,"d"),
  ("CONTAINER","warehouse_arrival_actual","وصول فعلي للمستودع",13,"d"),
@@ -784,20 +807,109 @@ CHINA_FLAT_COLS = [
  ("LINE","total_qty","إجمالي الكمية",10,"n"),("LINE","unit_cost","تكلفة الوحدة",10,"n"),("LINE","cbm","CBM",8,"n"),
  ("LINE","gross_weight_kg","وزن إجمالي",9,"n"),("LINE","net_weight_kg","وزن صافي",9,"n"),
  ("LINE","production_ready_date","جاهزية الإنتاج",12,"d"),
- ("LINE","actual_load_date","تاريخ التحميل",12,"d"),("LINE","noon_sku","SKU نون",14,"t"),("LINE","amazon_sku","SKU أمازون",14,"t"),
+ ("LINE","noon_sku","SKU نون",14,"t"),("LINE","amazon_sku","SKU أمازون",14,"t"),
  ("LINE","trendyol_sku","SKU تريندول",14,"t"),("LINE","image_url","رابط الصورة",20,"g"),("LINE","notes","ملاحظات المنتج",22,"g"),
  ("STAMP","last_updated_at","آخر تحديث",12,"d"),("STAMP","updated_by","حدّث بواسطة",11,"g"),
  # أعمدة محسوبة بمعادلة — الموظف مبيكتبش فيها
  ("AUTO","line_amount","قيمة السطر (محسوب)",12,"g"),("AUTO","days_to_eta","أيام حتى ETA (محسوب)",11,"g"),
  ("AUTO","delay_days","أيام التأخير (محسوب)",11,"g"),("AUTO","row_state","اكتمال الصف (محسوب)",12,"g"),
 ]
+# ترتيب أعمدة شيت China الفعلي (التواريخ متجمّعة جنب بعض بترتيب الرحلة) + عناوينها عربي/صيني — لو غيّرت الترتيب في الشيت لازم يتغيّر هنا بنفس الشكل
+_CF_ORDER = [
+    "order_date",
+    "internal_order_no",
+    "po_no",
+    "barcode",
+    "product_image",
+    "shipment_id",
+    "container_no",
+    "production_ready_date",
+    "planned_etd",
+    "actual_load_date",
+    "actual_etd",
+    "eta_port",
+    "port_arrival_actual",
+    "eta_destination",
+    "warehouse_arrival_actual",
+    "status",
+    "next_action",
+    "supplier_name",
+    "buyer_company",
+    "shipment_mode",
+    "incoterm",
+    "origin_location",
+    "invoice_no",
+    "invoice_value",
+    "freight_value",
+    "currency",
+    "booking_no",
+    "container_count",
+    "final_destination",
+    "order_notes",
+    "seal_no",
+    "container_type",
+    "shipping_line",
+    "vessel_name",
+    "voyage_no",
+    "bl_no",
+    "port_of_loading",
+    "destination_port",
+    "customs_status",
+    "last_known_location",
+    "delay_reason",
+    "tracking_url",
+    "ctr_gross_weight_kg",
+    "ctr_total_cbm",
+    "ctr_total_cartons",
+    "ctr_total_units",
+    "line_id",
+    "sku",
+    "model_no",
+    "product_name_en",
+    "product_name_ar",
+    "variant",
+    "cartons",
+    "units_per_carton",
+    "total_qty",
+    "unit_cost",
+    "cbm",
+    "gross_weight_kg",
+    "net_weight_kg",
+    "noon_sku",
+    "amazon_sku",
+    "trendyol_sku",
+    "image_url",
+    "notes",
+    "last_updated_at",
+    "updated_by",
+    "line_amount",
+    "days_to_eta",
+    "delay_days",
+    "row_state",
+]
+_CF_LABELS_OVERRIDE = {
+    "order_date": 'تاريخ الطلبية\nOrder Date\n下单日期',
+    "production_ready_date": 'جاهزية الإنتاج\n生产完成日期',
+    "planned_etd": 'تاريخ الإبحار المتوقع\n预计开航日',
+    "actual_load_date": 'تاريخ التحميل\n装柜日期',
+    "port_of_loading": 'ميناء التحميل\n装货港',
+    "destination_port": 'ميناء الوصول\n目的港',
+    "actual_etd": 'تاريخ الإبحار الفعلي\n实际开航日',
+    "port_arrival_actual": 'وصول فعلي للميناء\n实际到港日',
+    "eta_destination": 'وصول متوقع للمستودع\n预计到仓',
+    "eta_port": 'متوقع الميناء\nETA - 预计到港',
+}
+_cf_by_key = {c[1]: c for c in CHINA_FLAT_COLS}
+_CF_GROUP_OVERRIDE = {"actual_load_date": "LINE"}
+CHINA_FLAT_COLS = [(_CF_GROUP_OVERRIDE.get(k, _cf_by_key[k][0]), k, _CF_LABELS_OVERRIDE.get(k, _cf_by_key[k][2]), _cf_by_key[k][3], _cf_by_key[k][4])
+                   for k in _CF_ORDER]
 CHINA_FLAT_KEYS = [c[1] for c in CHINA_FLAT_COLS]
 CHINA_FLAT_FORMULA_KEYS = {c[1] for c in CHINA_FLAT_COLS if c[0] == "AUTO"} | {"product_image"}   # أعمدة معادلات — الموظف مبيكتبش فيها
 CHINA_FLAT_INPUT_KEYS = [c[1] for c in CHINA_FLAT_COLS if c[1] not in CHINA_FLAT_FORMULA_KEYS]
-_CF_SHIP_ONLY = ["internal_order_no","po_no","supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no",
+_CF_SHIP_ONLY = ["order_date","internal_order_no","po_no","supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no",
                  "invoice_value","freight_value","currency","planned_etd","eta_destination","booking_no",
                  "container_count","final_destination"]
-_CF_SHIP_DATA = ["supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no","invoice_value",
+_CF_SHIP_DATA = ["order_date","supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no","invoice_value",
                  "freight_value","planned_etd","eta_destination","booking_no","container_count","order_notes"]
 _CF_CONT_ONLY = ["container_no","seal_no","container_type","vessel_name","voyage_no","port_arrival_actual","warehouse_arrival_actual",
                  "customs_status","last_known_location","delay_reason"]
@@ -809,7 +921,10 @@ _CF_LINE = ["line_id","sku","model_no","barcode","product_name_en","product_name
             "actual_load_date","noon_sku","amazon_sku","trendyol_sku","image_url","notes"]
 _CHINA_LABELS = {c[1]: c[2] for c in CHINA_FLAT_COLS}
 _AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
-TY_EXCLUDED_STATUSES = {"returned", "undelivered", "cancelled", "canceled", "waiting for payment"}
+TY_EXCLUDED_STATUSES = {"returned", "undelivered", "undeliveredandreturned", "cancelled", "canceled", "waiting for payment"}
+# تريندول: العمولة من غير ضريبة (النسبة المعلنة زي ما هي، مثلاً 18%). لو عايز تضيف ضريبة 15% على العمولة خليها 1.15. التوصيل صفر (متفق عليه).
+TY_COMM_VAT = 1.0
+TY_DEFAULT_COMM = 18.0
 TY_ADS_HEADERS = TABS_CONFIG["AdvertisementsTrendyol"]
 FAMILY_HOME_GROUP = {"kitchen_dining", "home_improvement", "gardening", "home_decor", "furniture", "bedding"}
 FAMILY_LABELS = {
@@ -898,6 +1013,11 @@ def get_tacweed_code_cost_map(env):
     """كود01 -> تكلفة (بتاخد أول تكلفة مسجلة لأي SKU مرتبط بالكود ده) | Code01 -> cost
     (first recorded cost among the SKUs sharing that code)."""
     return env._get_tacweed_bundle()["code_cost_map"]
+
+def get_sku_company(env, sku_up):
+    """مجموعة/شركة المنتج (عمود Company في تاب Tacweed، من عمود «الشركة» في ملف التكويد) أو "" لو مش مسجلة."""
+    info = env._get_tacweed_bundle()["data"].get(sku_up)
+    return (info or {}).get("company", "") or ""
 
 def get_sku_cost(env, sku_up):
     """يرجع تكلفة الوحدة لهذا الـ SKU: تكلفة مسجلة على نفس الـ SKU في تاب التكويد أولاً،
@@ -1136,7 +1256,13 @@ def get_com_map(env):
         sku_up = str(sku_raw).strip().upper()
         delivery = _f2(col(row, "مصاريف توصيل"))
         commission_pct = _f2(col(row, "العمولة"))
-        m[sku_up] = {"delivery": delivery, "commission_pct": commission_pct}
+        def _opt(*names):
+            v = col(row, *names)
+            return _f2(v) if str(v).strip() != "" else None
+        # أعمدة اختيارية لتاب COM_API: عمولة/توصيل كل نوع تنفيذ لوحده (لو مش موجودة بتفضل None)
+        m[sku_up] = {"delivery": delivery, "commission_pct": commission_pct,
+                     "delivery_fbn": _opt("توصيل FBN"), "commission_pct_fbn": _opt("عمولة FBN"),
+                     "delivery_fbb": _opt("توصيل FBB"), "commission_pct_fbb": _opt("عمولة FBB")}
     return m
 
 def get_live_map(env):
@@ -1213,6 +1339,13 @@ def china_row_status(r):
         return max(prog, key=_cs_prog)
     return cands[0]
 
+def _cs_etd_sailed(v):
+    """تاريخ الإبحار الفعلي اتحقق؟ لو في المستقبل (بتوقيت الرياض) = لأ. لو التاريخ مش مفهوم نعتبره سافر (زي الأول)."""
+    d = _china_date(v)
+    if not d:
+        return True
+    return d <= (datetime.utcnow() + timedelta(hours=3)).date()
+
 def _cs_floor(r, code):
     """الحالة ماتقلّش عن اللي التواريخ الفعلية بتقوله (مثلاً وصول فعلي للميناء = على الأقل «وصلت الميناء»)."""
     if code and _cs_prog(code) < 0:
@@ -1222,9 +1355,9 @@ def _cs_floor(r, code):
         implied = "Delivered to Warehouse"
     elif _cf_g(r, "port_arrival_actual"):
         implied = "Arrived at Port"
-    elif _cf_g(r, "actual_etd"):
+    elif _cf_g(r, "actual_etd") and _cs_etd_sailed(_cf_g(r, "actual_etd")):      # إبحار «فعلي» في المستقبل = لسه ماسافرتش
         implied = "Shipped / In Transit"
-    elif _cf_g(r, "actual_load_date"):
+    elif _cf_g(r, "actual_load_date") and _cf_g(r, "container_no"):      # تاريخ تحميل من غير حاوية = مش تحميل فعلي (ماينفعش يرفع الحالة)
         implied = "Loaded"
     elif _cf_g(r, "container_no"):
         implied = "Allocated to Container"
@@ -1708,6 +1841,7 @@ def _china_diff(env, parsed):
                         "ثابت": len(new) - len(added) - len(changed), "عندنا ومش في الملف": len(removed)})
     return summary, details
 
+CHINA_ORDER_TO_RIYADH_DAYS = 110   # من تاريخ الطلبية لحد ما الشحنة توصل مخزن الرياض (تقدير لما مفيش تاريخ وصول مكتوب ولا وصول فعلي للميناء)
 CHINA_RIYADH_LEAD_DAYS = 12      # تقدير الأيام من وصول الميناء لوصول مخزن الرياض (لما التاريخ الفعلي مش مكتوب)
 
 def _china_enrich(line, conts, ship_by_pair, ship_by_no):
@@ -1765,9 +1899,14 @@ def _china_enrich(line, conts, ship_by_pair, ship_by_no):
     if status == "incoming" and not e["_d"]["eta_dest"]:
         # التقدير بس من تاريخ الوصول الفعلي للميناء اللي موظف الجمرك كتبه — من غيره مفيش تقدير
         _base = _china_date(e["_d"]["port_arr"])
+        _od = _china_date(shp.get("order_date", ""))
         if _base:
             e["_d"]["eta_dest"] = (_base + timedelta(days=CHINA_RIYADH_LEAD_DAYS)).strftime("%Y-%m-%d")
             e["_d"]["eta_dest_est"] = True
+        elif _od:                # مفيش وصول فعلي للميناء: تاريخ الطلبية + 110 يوم (تقدير)
+            e["_d"]["eta_dest"] = (_od + timedelta(days=CHINA_ORDER_TO_RIYADH_DAYS)).strftime("%Y-%m-%d")
+            e["_d"]["eta_dest_est"] = True
+            e["_d"]["eta_dest_basis"] = "order"
     e["_upd"] = ctr.get("last_updated_at") or line.get("last_updated_at", "")
     e["_upd_by"] = ctr.get("updated_by") or line.get("updated_by", "")
     e["_qty"] = _china_int(line.get("total_qty", ""))
@@ -2593,7 +2732,7 @@ def build_daily_orders_family_stats_amazon_normal(dates, live_map=None): return 
 
 def build_daily_orders_family_stats_amazon_fba(dates, live_map=None):    return {}
 
-def _build_trendyol_bundle(raw):
+def _build_trendyol_bundle(raw, prod_comm=None):
     """يحوّل الصفوف الخام لقائمة طلبات جاهزة (تواريخ متحوّلة مرة واحدة) + خرائط العمولة والصور والأسماء."""
     out = {"rows": [], "comm": {}, "img": {}, "name": {}}
     if not raw or len(raw) < 2:
@@ -2632,6 +2771,15 @@ def _build_trendyol_bundle(raw):
         nm = g(row, "product name")
         if nm and bc not in out["name"]:
             out["name"][bc] = nm
+    # عمولة فعلية = النسبة × 1.15 (ضريبة على العمولة)؛ ولو الباركود من غير نسبة: من تاب المنتجات (Commission %) أو الافتراضي
+    prod_comm = prod_comm or {}
+    for r in out["rows"]:
+        bc = r["bc"]
+        if bc not in out["comm"]:
+            out["comm"][bc] = prod_comm.get(bc, TY_DEFAULT_COMM)
+    for bc, v in prod_comm.items():
+        out["comm"].setdefault(bc, v)
+    out["comm"] = {bc: round(v * TY_COMM_VAT, 2) for bc, v in out["comm"].items()}
     return out
 
 def get_trendyol_commission_map(env):
@@ -3317,6 +3465,10 @@ def compute_warehouse_stockout_rows(env):
         _cn_by_code, _cn_cfg = {}, None
     _today_wh = datetime.now().date()
 
+    try:
+        _min_units_wh = env.get_minutes_units(30) or {}
+    except Exception:
+        _min_units_wh = {}
     rows = []
     for code, qty_str in stock_map_wh.items():
         try:
@@ -3327,6 +3479,7 @@ def compute_warehouse_stockout_rows(env):
         skus = reverse_map_wh.get(code, [])
         asins = reverse_map_amz_wh.get(code, [])
         total_sold_noon = sum(sum(multi_counts_wh.get(sku_up, {}).values()) for sku_up in skus)
+        total_sold_noon += sum(_min_units_wh.get(str(sku_up).upper(), 0) * (window_days / 30.0) for sku_up in skus)   # «نون مينتس» (من مخزون FBN) — آخر 30 يوم مضروبة في نسبة النافذة
         total_sold_amz  = sum(sum(multi_counts_amz_wh.get(asin_up, {}).values()) for asin_up in asins)
         total_sold_ty = sum(sum(multi_counts_ty_wh.get(sku_up, {}).values()) for sku_up in skus)
         total_sold = total_sold_noon + total_sold_amz + total_sold_ty
@@ -3846,6 +3999,10 @@ def _t14_build_rows(env, kind, sales_dates, sales_display_days):
     else:
         multi_counts_t14 = build_daily_orders_counts_fbb(env, sales_dates)
         prices_map_t14   = build_daily_orders_prices_fbb(env, sales_dates)
+    try:
+        _min_units_t14 = env.get_minutes_units(30) if kind == "fbn" else {}
+    except Exception:
+        _min_units_t14 = {}
     rows = []
     for sku_up, info in env.inv_map.items():
         stock       = info.get("total_stock", 0)
@@ -3857,6 +4014,8 @@ def _t14_build_rows(env, kind, sales_dates, sales_display_days):
         total_recent = sum(day_counts.get(d, 0) for d in sales_dates)
         avg_daily_t14 = (total_recent / sales_display_days) if sales_display_days > 0 else (sales_month / 30 if sales_month > 0 else 0)
         effective_avg_t14 = avg_daily_t14 if avg_daily_t14 > 0 else (sales_month / 30 if sales_month > 0 else 0)
+        if kind == "fbn":        # «نون مينتس» بتسحب من مخزون FBN → بتتضاف على معدل السحب (متوسط 30 يوم لحد آخر كشف)
+            effective_avg_t14 += _min_units_t14.get(str(sku_up).upper(), 0) / 30.0
         days_to_stockout_t14 = round(stock / effective_avg_t14) if effective_avg_t14 > 0 else 9999
         rows.append({
             "sku": sku_disp, "sku_up": sku_up,
@@ -4055,6 +4214,35 @@ def to_excel(df):
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
         df.to_excel(w, index=False)
+    return buf.getvalue()
+
+def to_excel_com(df):
+    """Excel لجداول العمولة/التوصيل: أعمدة الـ % بتتحفظ كنسبة حقيقية بتنسيق 0.00% (من غير ما تبقى 1610%)،
+    والأرقام التانية متقرّبة لرقمين عشريين، والهيدر متجمّد والأعمدة بعرض مناسب."""
+    out = df.copy()
+    pct = [c for c in out.columns if "%" in str(c)]
+    for c in pct:
+        out[c] = pd.to_numeric(out[c], errors="coerce") / 100
+    for c in out.columns:
+        if c not in pct and str(out[c].dtype).startswith("float"):
+            out[c] = out[c].round(2)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        out.to_excel(w, index=False, sheet_name="Sheet1")
+        ws = w.sheets["Sheet1"]
+        ws.freeze_panes = "A2"
+        for i, c in enumerate(out.columns, start=1):
+            col = ws.cell(row=1, column=i).column_letter
+            ws.column_dimensions[col].width = min(max(len(str(c)) + 4, 12), 60) if c not in ("المنتج", "Title") else 50
+            if c in pct:
+                fmt = "0.00%"
+            elif str(out[c].dtype).startswith("float"):
+                fmt = "#,##0" if (out[c].dropna() % 1 == 0).all() else "#,##0.00"
+            else:
+                fmt = None
+            if fmt:
+                for r in range(2, len(out) + 2):
+                    ws.cell(row=r, column=i).number_format = fmt
     return buf.getvalue()
 
 def make_empty_template(columns):
@@ -4451,37 +4639,15 @@ def ct_parse_date(v, year=None, anchor=None, limit=None, floor=None):
     s = str(v).strip().translate(_CT_DIGITS)
     if not s:
         return ""
+    if re.fullmatch(r"\d{5}", s) and 40000 < int(s) < 60000:      # رقم تاريخ الإكسيل جاي كنص (46276 = 2026-09-11)
+        return (datetime(1899, 12, 30) + timedelta(days=int(s))).strftime("%Y-%m-%d")
     m = re.match(r"^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})(?:\D.*)?$", s)
     try:
         if m:
             return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%Y-%m-%d")
         m = re.match(r"^(\d{1,2})[./\-](\d{1,2})$", s)
         if m and year:
-            if limit and re.fullmatch(r"[123]", m.group(2)):
-                # 8٫2 ممكن تكون 2 أو 20 أغسطس (الإكسيل بيشيل الصفر): نختار اللي قبل الحد (تاريخ الإبحار)، ولو الاتنين ينفعوا مش هنخمّن
-                try:
-                    c1 = datetime(int(year), int(m.group(1)), int(m.group(2)))
-                    c2 = datetime(int(year), int(m.group(1)), int(m.group(2)) * 10)
-                    ok = [x for x in (c1, c2) if x.strftime("%Y-%m-%d") <= limit]
-                    if len(ok) == 1:
-                        return ok[0].strftime("%Y-%m-%d")
-                    if len(ok) == 2:
-                        return ""
-                except ValueError:
-                    pass
-            if floor and re.fullmatch(r"[123]", m.group(2)):
-                # تاريخ الإبحار 9٫3 ممكن 3 أو 30 سبتمبر: لازم يكون بعد التحميل. لو الاتنين ينفعوا ناخد الأقرب لو الفرق معقول (≤ 25 يوم)
-                try:
-                    c1 = datetime(int(year), int(m.group(1)), int(m.group(2)))
-                    c2 = datetime(int(year), int(m.group(1)), int(m.group(2)) * 10)
-                    ok = [x for x in (c1, c2) if x.strftime("%Y-%m-%d") >= floor]
-                    if len(ok) == 1:
-                        return ok[0].strftime("%Y-%m-%d")
-                    if len(ok) == 2:
-                        fl = datetime.strptime(floor, "%Y-%m-%d")
-                        return c1.strftime("%Y-%m-%d") if (c1 - fl).days <= 25 else ""
-                except ValueError:
-                    pass
+            # 8٫2 = يوم 2 شهر 8 دايمًا (مش يوم 20) — في أي حقل
             day = int(m.group(2))
             if day in (40, 50, 60, 70, 80, 90):      # 5٫8 بتتعرض 5٫80 (خلية بخانتين عشريتين) = 8 مايو، مش يوم 80
                 day //= 10
@@ -5531,3 +5697,1621 @@ ADS_GLOSSARY_HTML = (
     '<b>تغطية</b> = عدد أيام المخزون الكافية على معدل البيع الحالي.'
     '</div>'
 )
+
+
+# ═══════════════════════ حسابات المتاجر (نون) | Store accounts — Noon ═══════════════════════
+ACCT_FIN_NUM = ("Net Proceeds", "Referral Fee including VAT", "Fullfilment & Logistics Fees including VAT",
+                "Shipping Credits including VAT", "Other Order Fees including VAT", "Order Subsidies including VAT", "Non-Order Fees including VAT",
+                "Non-Order Subsidies including VAT", "Others including VAT", "Total")
+
+
+def _acct_num(x):
+    """يقرا رقم من نص الشيت: فواصل آلاف، فاصلة عشرية، سالب بأقواس أو علامة − ، أرقام هندية."""
+    if isinstance(x, (int, float)):
+        return float(x)
+    t = str(x).strip()
+    if not t:
+        return 0.0
+    t = t.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,"))
+    t = t.replace("\u2212", "-").replace("\u2013", "-").replace("\xa0", "").replace(" ", "")
+    neg = t.startswith("(") and t.endswith(")")
+    t = t.strip("()")
+    if "," in t and "." in t:
+        t = t.replace(",", "") if t.rfind(".") > t.rfind(",") else t.replace(".", "").replace(",", ".")
+    elif "," in t:
+        parts = t.split(",")
+        t = t.replace(",", "") if (len(parts[-1]) == 3 and len(parts) > 1 and parts[0].lstrip("-") != "0") else t.replace(",", ".")
+    try:
+        v = float(t)
+    except Exception:
+        return 0.0
+    return -v if neg else v
+
+
+def acct_rows_to_df(raw):
+    """raw = قيم الشيت (أول صف عناوين) → DataFrame. الأعمدة الرقمية بتتحوّل لأرقام."""
+    import pandas as pd
+    if not raw or len(raw) < 2:
+        return pd.DataFrame()
+    hdr = [str(h).strip() for h in raw[0]]
+    n = len(hdr)
+    df = pd.DataFrame((r[:n] if len(r) >= n else r + [""] * (n - len(r)) for r in raw[1:] if r and any(c != "" for c in r)),
+                      columns=hdr)
+    for c in ACCT_FIN_NUM:
+        if c in df.columns:
+            v = pd.to_numeric(df[c], errors="coerce")      # الأرقام العادية بسرعة؛ اللي مش عادي (فواصل/أقواس/هندي) بيعدّي على _acct_num زي الأول
+            bad = v.isna()
+            if bad.any():
+                v[bad] = df.loc[bad, c].map(_acct_num)
+            df[c] = v.astype(float)
+    return df
+
+
+def acct_noon_changes(fin, d_from=None, d_to=None, min_orders=20):
+    """تعديلات نون الرجعية (order_update): لكل كشف + منتج → عدد الأوردرات وإجمالي الخصم/الرجوع.
+    الخصم الكبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي."""
+    import pandas as pd
+    if fin is None or fin.empty or "Transaction Type" not in fin.columns:
+        return pd.DataFrame()
+    u = fin[fin["Transaction Type"].astype(str) == "order_update"].copy()
+    if u.empty:
+        return pd.DataFrame()
+    td = pd.to_datetime(u["Transaction Date"], errors="coerce")
+    od = pd.to_datetime(u.get("Order Date"), errors="coerce")
+    if d_from is not None:
+        u = u[td.dt.date >= d_from]
+        td, od = td.loc[u.index], od.loc[u.index]
+    if d_to is not None:
+        u = u[td.dt.date <= d_to]
+        td, od = td.loc[u.index], od.loc[u.index]
+    if u.empty:
+        return pd.DataFrame()
+    u["_td"], u["_od"] = td, od
+    u["_sku"] = u.get("Partner SKUs", "").astype(str).replace({"nan": "", "None": ""})
+    g = u.groupby(["Reference Nr", "_sku"], dropna=False).agg(
+        التاريخ=("_td", "max"), أوردرات=("Order Nr", "nunique"), أسطر=("Total", "size"),
+        أقدم_أوردر=("_od", "min"), أحدث_أوردر=("_od", "max"),
+        رسوم_الإحالة=("Referral Fee including VAT", "sum"), رسوم_الشحن=("Fullfilment & Logistics Fees including VAT", "sum"),
+        إعانات_الطلب=("Order Subsidies including VAT", "sum"), الإجمالي=("Total", "sum")).reset_index()
+    g["متوسط_للأوردر"] = (g["الإجمالي"] / g["أوردرات"].where(g["أوردرات"] > 0, 1)).round(2)
+    g["رجعي_يوم"] = (g["التاريخ"] - g["أقدم_أوردر"]).dt.days
+    g["الحالة"] = ""
+    big = g["أوردرات"] >= min_orders
+    g.loc[big & (g["الإجمالي"] < 0), "الحالة"] = "🔴 تعديل رجعي (خصم)"
+    g.loc[big & (g["الإجمالي"] > 0), "الحالة"] = "🟢 تعديل رجعي (رجوع)"
+    g = g.rename(columns={"Reference Nr": "الكشف", "_sku": "المنتج (Partner SKU)"})
+    for c in ("التاريخ", "أقدم_أوردر", "أحدث_أوردر"):
+        g[c] = g[c].dt.date
+    for c in ("رسوم_الإحالة", "رسوم_الشحن", "إعانات_الطلب", "الإجمالي"):
+        g[c] = g[c].round(2)
+    return g.sort_values("الإجمالي").reset_index(drop=True)
+
+
+def acct_noon_changes_orders(fin, ref, sku):
+    """أوردرات تعديل واحد (كشف + منتج) — للإكسيل اللي يتبعت لدعم نون."""
+    import pandas as pd
+    u = fin[(fin["Transaction Type"].astype(str) == "order_update") & (fin["Reference Nr"].astype(str) == str(ref)) &
+            (fin.get("Partner SKUs", "").astype(str) == str(sku))]
+    cols = [c for c in ("Order Nr", "Item Nr", "Order Date", "Transaction Date", "Referral Fee including VAT",
+                        "Fullfilment & Logistics Fees including VAT", "Order Subsidies including VAT", "Total") if c in u.columns]
+    return u[cols].reset_index(drop=True)
+
+
+def acct_noon_summary(fin, d_from=None, d_to=None):
+    """يلخّص دفتر المالية (DataFrame لمتجر واحد أو أكتر). يرجع dict فيه الإجماليات والجداول."""
+    import pandas as pd
+    out = {"kpi": {}, "statements": pd.DataFrame(), "payments": pd.DataFrame(), "skus": pd.DataFrame(), "daily": pd.DataFrame(), "df": fin}
+    if fin is None or fin.empty:
+        return out
+    df = fin.copy()
+    df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    out["df"] = df
+    if df.empty:
+        return out
+    tt = df["Transaction Type"].astype(str)
+    earn = df[tt.isin(["order", "order_update", "statement_fee"])]
+    pay = df[tt == "payment"]
+    bt = df[tt == "balance_transfer"]
+    sf = df[tt == "statement_fee"]
+    orow = df[tt == "order"]
+    upd = df[tt == "order_update"]
+    S = lambda d, c: float(d[c].sum()) if c in d.columns else 0.0
+    k = {
+        "net": S(earn, "Net Proceeds"),
+        "referral": S(earn, "Referral Fee including VAT"),
+        "fulfil": S(earn, "Fullfilment & Logistics Fees including VAT"),
+        "other_fees": S(earn, "Other Order Fees including VAT"),
+        "subsidy": S(earn, "Order Subsidies including VAT"),
+        "ads": S(sf, "Non-Order Fees including VAT"),                      # إعلانات/رسوم الكشف
+        "nonorder_fees_other": S(earn[tt.loc[earn.index] != "statement_fee"], "Non-Order Fees including VAT"),
+        "nonorder_sub": S(earn, "Non-Order Subsidies including VAT"),
+        "earned": S(earn, "Total"),
+        "paid": -S(pay, "Total"),
+        "transfers": -S(bt, "Total"),
+        "balance": S(df, "Total"),
+        "orders_n": int((orow["Net Proceeds"] > 0).sum()),
+        "returns_n": int((upd["Net Proceeds"] < 0).sum()),
+        "returns_amt": S(upd[upd["Net Proceeds"] < 0], "Net Proceeds"),
+    }
+    out["kpi"] = k
+    cols = [c for c in ACCT_FIN_NUM if c in df.columns]
+    # الكشوف الأسبوعية: Reference Nr بيبدأ بـ PS-
+    st_ = earn[earn["Reference Nr"].astype(str).str.startswith("PS-")]
+    if not st_.empty:
+        g = st_.groupby("Reference Nr").agg(**{"تاريخ الكشف": ("_d", "max"), "صفوف": ("Total", "size")},
+                                           **{c: (c, "sum") for c in cols if c != "Others including VAT"}).reset_index()
+        out["statements"] = g.sort_values("تاريخ الكشف", ascending=False)
+    p = df[tt.isin(["payment", "balance_transfer"])]
+    if not p.empty:
+        out["payments"] = p[["_d", "Reference Nr", "Title", "Transaction Type", "Total"]].rename(columns={"_d": "التاريخ"}).sort_values("التاريخ", ascending=False)
+    # حسب الصنف (SKU) — الصفوف اللي ليها SKU بس (رسوم الشحن بدون صنف بتتحسب لوحدها)
+    it = earn[(earn["Item Nr"].astype(str).str.strip() != "") & (earn["SKUs"].astype(str).str.strip() != "")]
+    if not it.empty:
+        it = it.assign(_sold=(it["Net Proceeds"] > 0).astype(int),      # أي صف بنتيجة موجبة = قطعة اتباعت (فيه أوردرات بتنزل order_update موجب من غير صف order — زي إكسيل المحاسب)
+                   
+                       _ret=((it["Transaction Type"] == "order_update") & (it["Net Proceeds"] < 0)).astype(int))
+        sk = it.groupby("SKUs").agg(**{"Partner SKU": ("Partner SKUs", "first"), "مبيع": ("_sold", "sum"), "مرتجع": ("_ret", "sum")},
+                                    **{c: (c, "sum") for c in ("Net Proceeds", "Referral Fee including VAT", "Fullfilment & Logistics Fees including VAT",
+                                                               "Other Order Fees including VAT", "Order Subsidies including VAT", "Total") if c in it.columns}).reset_index()
+        out["skus"] = sk.sort_values("Total", ascending=False)
+    unalloc = earn[(earn["Item Nr"].astype(str).str.strip() == "") & (tt.loc[earn.index] != "statement_fee")]
+    out["unallocated"] = float(unalloc["Total"].sum()) if not unalloc.empty else 0.0
+    dly = earn.groupby("_d")[["Net Proceeds", "Total"]].sum().reset_index().rename(columns={"_d": "التاريخ"})
+    out["daily"] = dly.sort_values("التاريخ")
+    return out
+
+
+def acct_noon_pending(fin, orders, today=None):
+    """أوردرات اتسلّمت (item_status=delivered) ومالهاش أي صف في دفتر المالية = لسه ماظهرتش في كشف."""
+    import pandas as pd
+    if orders is None or orders.empty:
+        return pd.DataFrame()
+    today = today or datetime.now().date()
+    seen = set(fin["Item Nr"].astype(str).str.strip()) if fin is not None and not fin.empty and "Item Nr" in fin.columns else set()
+    o = orders[orders["item_status"].astype(str).str.lower() == "delivered"].copy()
+    o = o[~o["item_nr"].astype(str).str.strip().isin(seen)]
+    if o.empty:
+        return o
+    o["_dd"] = pd.to_datetime(o["delivered_at"].astype(str).str.replace(" UTC", "", regex=False), errors="coerce")
+    start = None
+    try:                                                      # الدفتر بيبدأ من أول معاملة — اللي اتسلّم قبلها مش هيظهر فيه أصلاً فمش بنعدّه «متأخر»
+        start = pd.to_datetime(fin["Transaction Date"], errors="coerce").min()
+        if pd.notna(start):
+            o = o[o["_dd"] >= start]
+    except Exception:
+        start = None
+    ref = pd.Timestamp(today) if today else pd.Timestamp.now()
+    o["أيام من التسليم"] = (ref - o["_dd"]).dt.days
+    o["الحالة"] = o["أيام من التسليم"].map(lambda d: "⚠️ متأخر" if d > 7 else "عادي (أقل من أسبوع)")
+    o = o.sort_values("_dd")
+    o.attrs["ledger_start"] = start.date() if start is not None and pd.notna(start) else None
+    return o
+
+
+def acct_noon_breakdown(fin, statements=None, d_from=None, d_to=None):
+    """ملخص زي صفحة نون (تفقيط الكشف). statements = قايمة Reference Nr لكشوف محددة (PS-...) — لو اتحددت الدفعات بتتحسب لحد تاريخ آخر كشف.
+    لو مفيش: كل صفوف الفترة (Transaction Date). يرجع (list of (label, value, kind), total).
+    الربط (متحقق منه على كشف حقيقي): الإحالة=Referral · الشحن المباشر=رسوم الشحن بدون Item Nr · الصادرة FBN=رسوم الشحن بـ Item Nr ·
+    الإعلان=Non-Order Fees في صفوف statement_fee · الضمان=Non-Order Fees في صفوف الأوردرات · تخفيض الإعلان=Non-Order Subsidies ·
+    التصدير الخارجي=Order Subsidies · Other Order Fees=عودة التالفة + إدارية للإرجاع مجمّعين (مش بينفصلوا في التقرير)."""
+    import pandas as pd
+    if fin is None or fin.empty:
+        return [], 0.0
+    df = fin.copy()
+    df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
+    tt = df["Transaction Type"].astype(str)
+    if statements:
+        body = df[df["Reference Nr"].isin(statements) & tt.isin(["order", "order_update", "statement_fee"])]
+        dmax = body["_d"].max() if not body.empty else None
+        money = df[tt.isin(["payment", "balance_transfer"])]
+        if dmax is not None:
+            money = money[money["_d"] <= dmax]
+    else:
+        if d_from:
+            df = df[df["_d"] >= d_from]
+        if d_to:
+            df = df[df["_d"] <= d_to]
+        tt = df["Transaction Type"].astype(str)
+        body = df[tt.isin(["order", "order_update", "statement_fee"])]
+        money = df[tt.isin(["payment", "balance_transfer"])]
+    bt = body["Transaction Type"].astype(str)
+    noitem = body["Item Nr"].astype(str).str.strip() == ""
+    S = lambda d, c: float(d[c].sum())
+    oth = body["Other Order Fees including VAT"]
+    sf = body[bt == "statement_fee"]
+    it_rows = body[bt != "statement_fee"]
+    _so = body["Order Subsidies including VAT"]
+    _fl = body["Fullfilment & Logistics Fees including VAT"]
+    _is_dlv = noitem | (((_so - (-_fl) * 0.2).abs() < 0.02) & (_fl < 0) & (_so > 0))   # إعانة التوصيل: على سطر الأوردر (من غير SKU) أو = 20% من رسم الشحن على نفس السطر
+    _sub_dlv = float(_so[_is_dlv].sum())
+    _sub_ref = float(_so[~_is_dlv].sum())
+    mt = money["Transaction Type"].astype(str)
+    return acct_noon_brk_labels(dict(
+        net=S(body, "Net Proceeds"), nos=S(body, "Non-Order Subsidies including VAT"), sub_ref=_sub_ref, sub_dlv=_sub_dlv,
+        oth=float(oth.sum()), ads=S(sf, "Non-Order Fees including VAT"), referral=S(body, "Referral Fee including VAT"),
+        ship_direct=S(body[noitem], "Fullfilment & Logistics Fees including VAT"),
+        ship_fbn=S(body[~noitem], "Fullfilment & Logistics Fees including VAT"),
+        warranty=S(it_rows, "Non-Order Fees including VAT"),
+        pay=S(money[mt == "payment"], "Total"), bt=S(money[mt == "balance_transfer"], "Total")))
+
+
+def acct_noon_brk_labels(b):
+    """بنود تفقيط الكشف من مجاميع جاهزة (b = dict) — بتتستخدم من الحساب العادي ومن حساب PostgreSQL، فالأسماء في مكان واحد."""
+    L = [
+        ("صافي العائدات", float(b["net"]), "in"),
+        ("رسوم الإعلان (تخفيض)", float(b["nos"]), "in"),
+        ("إعانة رسوم الإحالة (≈5% من السعر — FBN)", float(b["sub_ref"]), "in"),
+        ("رسوم التصدير الخارجي (إعانة التوصيل 20% — FBB)", float(b["sub_dlv"]), "in"),
+        ("رسوم عودة التالفة / إدارية للإرجاع (مجمّعة — نون بتفصلهم)", float(b["oth"]), "in"),
+        ("رسوم الإعلان", float(b["ads"]), "out"),
+        ("رسوم الإحالة", float(b["referral"]), "out"),
+        ("رسوم الشحن المباشر", float(b["ship_direct"]), "out"),
+        ("رسوم الصادرة FBN", float(b["ship_fbn"]), "out"),
+        ("رسوم الضمان", float(b["warranty"]), "out"),
+        ("تحويل بنكي", float(b["pay"]), "pay"),
+        ("تحويل الرصيد", float(b["bt"]), "pay"),
+    ]
+    total = sum(v for _l, v, _k in L)
+    return L, total
+
+
+def acct_noon_profit_raw(fin, d_from=None, d_to=None, alloc_order=False):
+    """المرحلة الأولى من ربحية المنتجات (تجميع الدفتر): بيرجع (g, o_tot, o_sub, im).
+    g = جدول الأصناف قبل التكلفة، o_tot/o_sub = رسوم/دعم الأوردرات اللي من غير SKU، im = (أوردر, Item, SKU) لتوزيعها.
+    الجزء ده هو اللي بيتحسب جوه PostgreSQL في التطبيق (نفس الأعمدة بالظبط)."""
+    import pandas as pd
+    if fin is None or fin.empty:
+        return None
+    df = fin.copy()
+    df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    tt = df["Transaction Type"].astype(str)
+    it = df[tt.isin(["order", "order_update"]) & (df["Item Nr"].astype(str).str.strip() != "") & (df["SKUs"].astype(str).str.strip() != "")]
+    if it.empty:
+        return None
+    it = it.assign(_sold=(it["Net Proceeds"] > 0).astype(int),
+                   _ret=((it["Transaction Type"] == "order_update") & (it["Net Proceeds"] < 0)).astype(int),
+                   _np_sold=it["Net Proceeds"].where(it["Net Proceeds"] > 0, 0.0),
+                   _fee=it["Referral Fee including VAT"] + it["Fullfilment & Logistics Fees including VAT"] + it["Other Order Fees including VAT"] + it["Non-Order Fees including VAT"],
+                   _sub=it["Order Subsidies including VAT"] + it["Non-Order Subsidies including VAT"])
+    g = it.groupby("SKUs").agg(**{"المنتج": ("Title", "first"), "Partner SKU": ("Partner SKUs", "first"),
+                                  "مبيع": ("_sold", "sum"), "مرتجع": ("_ret", "sum"),
+                                  "صافي المبيعات": ("Net Proceeds", "sum"), "_بيع": ("_np_sold", "sum"), "الرسوم": ("_fee", "sum"),
+                                  "دعم": ("_sub", "sum"), "الصافي بعد الرسوم": ("Total", "sum")}).reset_index().rename(columns={"SKUs": "SKU"})
+    o_tot = o_sub = im = None
+    if alloc_order:
+        ol = df[tt.isin(["order", "order_update"]) & (df["SKUs"].astype(str).str.strip() == "") & (df["Order Nr"].astype(str).str.strip() != "")]
+        if not ol.empty:
+            ol = ol.assign(_on=ol["Order Nr"].astype(str).str.strip())
+            o_tot = ol.groupby("_on")["Total"].sum()
+            o_sub = ol.groupby("_on")["Order Subsidies including VAT"].sum()
+            im = it.assign(_on=it["Order Nr"].astype(str).str.strip()).drop_duplicates(["_on", "Item Nr"])[["_on", "SKUs"]]
+            im = im[im["_on"].isin(o_tot.index)]
+    return g, o_tot, o_sub, im
+
+
+def acct_noon_profit_finish(parts, cost_fn=None, ads_fn=None, vat=1.0, alloc_order=False, order_items=None):
+    """المرحلة التانية: توزيع رسوم الأوردرات + الضريبة + التكلفة والإعلانات والربح (بايثون على جدول الأصناف الصغير)."""
+    import pandas as pd
+    if parts is None:
+        return pd.DataFrame()
+    g, o_tot, o_sub, im = parts
+    g = g.copy()
+    if alloc_order and o_tot is not None:
+        _miss = set(o_tot.index) - set(im["_on"])
+        if callable(order_items):                    # التطبيق بيبعت دالة بتجيب أصناف الأوردرات الناقصة بس من PostgreSQL
+            order_items = order_items(sorted(_miss)) if _miss else None
+        if _miss and order_items is not None and not order_items.empty and {"order_nr", "sku"} <= set(order_items.columns):
+            _oi = order_items.assign(_on=order_items["order_nr"].astype(str).str.strip(), SKUs=order_items["sku"].astype(str).str.strip())
+            _oi = _oi[_oi["_on"].isin(_miss) & (_oi["SKUs"] != "")]
+            if "item_nr" in _oi.columns:
+                _oi = _oi.drop_duplicates(["_on", "item_nr"])
+            if not _oi.empty:
+                im = pd.concat([im, _oi[["_on", "SKUs"]]], ignore_index=True)
+        if not im.empty:
+            n = im.groupby("_on")["SKUs"].transform("size")
+            im = im.assign(_t=im["_on"].map(o_tot) / n, _s=im["_on"].map(o_sub) / n)
+            a = im.groupby("SKUs")[["_t", "_s"]].sum()
+            _newsku = [s for s in a.index if s not in set(g["SKU"])]
+            if _newsku:
+                g = pd.concat([g, pd.DataFrame({"SKU": _newsku, "المنتج": "", "Partner SKU": "", "مبيع": 0, "مرتجع": 0,
+                                                "صافي المبيعات": 0.0, "_بيع": 0.0, "الرسوم": 0.0, "دعم": 0.0, "الصافي بعد الرسوم": 0.0})], ignore_index=True)
+            g["الصافي بعد الرسوم"] = g["الصافي بعد الرسوم"] + g["SKU"].map(a["_t"]).fillna(0.0)
+            g["دعم"] = g["دعم"] + g["SKU"].map(a["_s"]).fillna(0.0)
+            g["الرسوم"] = g["الرسوم"] + (g["SKU"].map(a["_t"]).fillna(0.0) - g["SKU"].map(a["_s"]).fillna(0.0))
+    if vat and vat > 1:
+        for _c in ("صافي المبيعات", "_بيع", "الرسوم", "دعم", "الصافي بعد الرسوم"):
+            g[_c] = g[_c] / vat
+    g["صافي الكمية"] = g["مبيع"] - g["مرتجع"]
+    costs, ads, missing = [], [], []
+    for _, r in g.iterrows():
+        su, pu = str(r["SKU"]).strip().upper(), str(r["Partner SKU"]).strip().upper()
+        c = cost_fn(su, pu) if cost_fn else None
+        missing.append(c is None and r["صافي الكمية"] != 0)
+        costs.append(float(c) if c is not None else 0.0)
+        a_ = ads_fn(su, pu) if ads_fn else None
+        ads.append(float(a_) if a_ else 0.0)
+    g["تكلفة الوحدة"] = costs
+    g["إجمالي التكلفة"] = g["تكلفة الوحدة"] * g["صافي الكمية"]
+    g["الإعلانات"] = ads
+    g["الربح"] = g["الصافي بعد الرسوم"] - g["إجمالي التكلفة"] - g["الإعلانات"]
+    g["هامش %"] = (g["الربح"] / g["صافي المبيعات"].where(g["صافي المبيعات"] != 0)).fillna(0) * 100
+    g["تكلفة ناقصة"] = missing
+    return g.sort_values(["صافي الكمية", "الربح"], ascending=False).reset_index(drop=True)
+
+
+def acct_noon_profit(fin, d_from=None, d_to=None, cost_fn=None, ads_fn=None, vat=1.0, alloc_order=False, order_items=None):
+    """ربحية كل منتج (SKU) في الفترة، من الأكتر كمية للأقل.
+    cost_fn(sku_up, psku_up) -> تكلفة الوحدة أو None · ads_fn(sku_up, psku_up) -> إنفاق إعلانات أو None.
+    الصافي بعد الرسوم = عمود Total (صافي المبيعات + العمولة + الشحن + رسوم أخرى + الدعم، بعد خصم المرتجع).
+    الربح = الصافي بعد الرسوم − (التكلفة × الكمية الصافية) − الإعلانات.
+    متقسمة: acct_noon_profit_raw (تجميع الدفتر — بيتحسب في PostgreSQL) + acct_noon_profit_finish."""
+    parts = acct_noon_profit_raw(fin, d_from, d_to, alloc_order)
+    return acct_noon_profit_finish(parts, cost_fn, ads_fn, vat, alloc_order, order_items)
+
+
+def acct_noon_storage(stor, stores=None, d_from=None, d_to=None, vat=1.0):
+    """رسوم تخزين FBN (تاب Noon_Storage_API) مقسّمة على الفترة المختارة.
+    الرسوم شهرية: كل شهر بيدخل بنسبة أيامه اللي واقعة جوه (من..إلى). charged_amount من نون من غير ضريبة، فبنضرب ×1.15 لما العرض «شامل الضريبة».
+    بيرجّع (جدول لكل SKU: SKU / الرسوم / الدعم / الصافي ، إجماليات {charge, subsidy, net})."""
+    import calendar
+    import pandas as pd
+    z = {"charge": 0.0, "subsidy": 0.0, "net": 0.0}
+    if stor is None or stor.empty or "charged_amount" not in stor.columns or "service_month" not in stor.columns:
+        return pd.DataFrame(columns=["SKU", "الرسوم", "الدعم", "الصافي"]), z
+    df = stor.copy()
+    if stores and "Store" in df.columns:
+        df = df[df["Store"].isin(list(stores))]
+    df["_amt"] = pd.to_numeric(df["charged_amount"], errors="coerce").fillna(0.0)
+    ym = df["service_month"].astype(str).str.strip().str[:7]
+    w = []
+    for m in ym:
+        try:
+            y, mo = int(m[:4]), int(m[5:7])
+            nd = calendar.monthrange(y, mo)[1]
+            a, b = pd.Timestamp(y, mo, 1).date(), pd.Timestamp(y, mo, nd).date()
+            lo, hi = max(a, d_from) if d_from else a, min(b, d_to) if d_to else b
+            w.append(max((hi - lo).days + 1, 0) / nd)
+        except Exception:
+            w.append(0.0)
+    f = (1.15 if (not vat or vat <= 1) else 1.0)
+    df["_amt"] = df["_amt"] * pd.Series(w, index=df.index) * f
+    df = df[df["_amt"] != 0]
+    if df.empty:
+        return pd.DataFrame(columns=["SKU", "الرسوم", "الدعم", "الصافي"]), z
+    sub = df["description_en"].astype(str).str.contains("subsidy", case=False) if "description_en" in df.columns else (df["_amt"] < 0)
+    df = df.assign(SKU=df["sku"].astype(str).str.strip().str.upper(), _c=df["_amt"].where(~sub, 0.0), _s=df["_amt"].where(sub, 0.0))
+    g = df.groupby("SKU").agg(**{"الرسوم": ("_c", "sum"), "الدعم": ("_s", "sum")}).reset_index()
+    g["الصافي"] = g["الرسوم"] + g["الدعم"]
+    return g, {"charge": float(g["الرسوم"].sum()), "subsidy": float(g["الدعم"].sum()), "net": float(g["الصافي"].sum())}
+
+
+def acct_noon_report(fin, d_from=None, d_to=None, cost_fn=None, vat=1.0, order_items=None, by="store", group_fn=None):
+    """تقرير زي G Rep / M Rep عند المحاسب: لكل متجر (by="store") أو مجموعة (by="group") —
+    مبيعات / مرتجع / خصومات و عمولات / تعويض و رد عمولات / إعلانات (للمتاجر بس) بأعمدة الكمية، تكلفة المبيعات، صافي المبيعات، الربح.
+    بيرجع list من {"name","qty","cost","net","profit","rows":[(label, qty, cost, net, profit)]} + إجمالي عام.
+    تكلفة المنتج الناقصة = صفر (زي المحاسب)."""
+    import pandas as pd
+    if fin is None or fin.empty:
+        return [], None
+    extra = []
+    if by == "store":
+        keys = sorted({str(x) for x in fin["Store"].astype(str) if x}) if "Store" in fin.columns else [""]
+    else:
+        keys = None
+    parts = []
+    if by == "store":
+        for stn in keys:
+            f = fin[fin["Store"].astype(str) == stn] if "Store" in fin.columns else fin
+            o = order_items
+            if o is not None and not o.empty and "Store" in o.columns:
+                o = o[o["Store"].astype(str) == stn]
+            pf = acct_noon_profit(f, d_from, d_to, cost_fn, None, vat=vat, alloc_order=True, order_items=o)
+            if pf.empty:
+                continue
+            try:
+                ads = acct_noon_statement_ads(f, d_from, d_to, vat)
+            except Exception:
+                ads = 0.0
+            try:
+                out = acct_noon_outside(f, d_from, d_to, pf, vat)
+            except Exception:
+                out = 0.0
+            parts.append((stn, pf, ads, out - ads))
+    else:
+        pf = acct_noon_profit(fin, d_from, d_to, cost_fn, None, vat=vat, alloc_order=True, order_items=order_items)
+        if pf.empty:
+            return [], None
+        pf = pf.assign(_grp=[(group_fn(str(a).strip().upper()) if group_fn else "") or "غير مصنف" for a in pf["SKU"]])
+        for gn, d in pf.groupby("_grp"):
+            parts.append((gn, d, 0.0, 0.0))
+        try:                                  # إعلانات + رسوم أوردرات مش متوزعة: مش تابعة لمجموعة، بنعرضها لوحدها عشان الإجمالي يطابق المتاجر
+            _ads = acct_noon_statement_ads(fin, d_from, d_to, vat)
+            _out = acct_noon_outside(fin, d_from, d_to, pf, vat)
+        except Exception:
+            _ads, _out = 0.0, 0.0
+        extra = [("إعلانات", -abs(_ads)), ("رسوم أوردرات مش متوزعة", _out - _ads)]
+        extra = [(l, v) for l, v in extra if abs(v) > 0.004]
+    out_rows = []
+    for name, d, ads, oth in parts:
+        cu = d["تكلفة الوحدة"]
+        s_q, r_q = float(d["مبيع"].sum()), -float(d["مرتجع"].sum())
+        s_c, r_c = float((cu * d["مبيع"]).sum()), -float((cu * d["مرتجع"]).sum())
+        s_n = float(d["_بيع"].sum())
+        r_n = float(d["صافي المبيعات"].sum()) - s_n
+        comp = float(d["دعم"].sum())
+        fees = float(d["الصافي بعد الرسوم"].sum()) - float(d["صافي المبيعات"].sum()) - comp + oth
+        rows = [("مبيعات", s_q, s_c, s_n, s_n - s_c), ("مرتجع", r_q, r_c, r_n, r_n - r_c),
+                ("خصومات و عمولات", 0.0, 0.0, fees, fees), ("تعويض و رد عمولات", 0.0, 0.0, comp, comp)]
+        if by == "store":
+            rows.append(("إعلانات", 0.0, 0.0, -abs(ads), -abs(ads)))
+        rows = [r for r in rows if any(abs(x) > 0.004 for x in r[1:])]
+        tot = [sum(r[i] for r in rows) for i in range(1, 5)]
+        out_rows.append({"name": name, "qty": tot[0], "cost": tot[1], "net": tot[2], "profit": tot[3], "rows": rows})
+    out_rows.sort(key=lambda x: -x["qty"])
+    if by != "store" and extra:
+        out_rows.append({"name": "إعلانات ورسوم غير موزعة", "qty": 0.0, "cost": 0.0, "net": sum(v for _, v in extra), "profit": sum(v for _, v in extra),
+                         "rows": [(l, 0.0, 0.0, v, v) for l, v in extra]})
+    grand = {"qty": sum(x["qty"] for x in out_rows), "cost": sum(x["cost"] for x in out_rows),
+             "net": sum(x["net"] for x in out_rows), "profit": sum(x["profit"] for x in out_rows)}
+    return out_rows, grand
+
+
+def acct_noon_recon(fin):
+    """تسوية: كل كشف أسبوعي (PS-...) مقابل الدفعات البنكية اللي سدّدته (+ تحويلات الرصيد اللي اتخصمت منه).
+    بيرجّع (df الكشوف، df دفعات ملهاش كشف في البيانات). على مرحلتين:
+      1) مطابقة مباشرة: كشف ↔ دفعة واحدة بنفس المبلغ (فرق أقل من ~0.1% أو 2 ريال، والدفعة بعد تاريخ الكشف) + لحد 3 تحويلات رصيد.
+      2) باقي الكشوف والدفعات بنوزّعهم بالترتيب الزمني (الأقدم الأول): دفعة تغطي أكتر من كشف، أو كشف على أكتر من دفعة، والكشف
+         السالب (خصم رجعي مثلاً) بيتخصم من الدفعة اللي بعده بدل ما يتحسب «لسه ماتحوّلش».
+    عمود «المتبقي» = اللي لسه ليك عند نون من الكشف ده (صفر لو اتسدّد)."""
+    import pandas as pd
+    import datetime as _dt
+    from itertools import combinations
+    cols = ["المتجر", "الكشف", "تاريخ الكشف", "قيمة الكشف", "دفعة بنكية", "تحويل رصيد", "تاريخ الدفع", "الفرق", "الحالة", "المتبقي"]
+    if fin is None or fin.empty:
+        return pd.DataFrame(columns=cols), pd.DataFrame()
+    df = fin.copy()
+    if "Store" not in df.columns:
+        df["Store"] = ""
+    df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
+    MIN_LAG = 3           # يوم — الدفعة بتتأخر عن الكشف على الأقل كام يوم عشان تتوزّع عليه (نون بتدفع بعد حوالي 7-8 أيام)
+    MAX_LAG = 75          # يوم — أقصى مدة بين الكشف والدفعة اللي بتتوزّع عليه في المرحلة التانية
+    out, orphans = [], []
+    for sname, g in df.groupby("Store"):
+        ttg = g["Transaction Type"].astype(str)
+        stm = g[g["Reference Nr"].astype(str).str.startswith("PS-") & ttg.isin(["order", "order_update", "statement_fee"])]
+        sts = stm.groupby("Reference Nr").agg(d=("_d", "max"), v=("Total", "sum")).reset_index().sort_values(["d", "Reference Nr"])
+        pays = [dict(d=r["_d"], v=-float(r["Total"]), used=False, kind="دفعة بنكية") for _, r in g[ttg == "payment"].iterrows()]
+        bts = [dict(d=r["_d"], v=-float(r["Total"]), used=False, kind="تحويل رصيد") for _, r in g[ttg == "balance_transfer"].iterrows()]
+        pays.sort(key=lambda x: x["d"])
+        rows = []
+        for _, s in sts.iterrows():
+            rows.append(dict(ref=s["Reference Nr"], d=s["d"], v=float(s["v"]), bank=0.0, tr=0.0, pd=None, rem=float(s["v"]), exact=False, note="", n_pay=0))
+        # ── المرحلة 1: مطابقة مباشرة (الدفعة لازم تكون بعد الكشف بحد أقصى MAX_LAG1 يوم، عشان دفعة 2026 ماتتربطش بكشف 2025 بالصدفة) ──
+        #    مرحلة أ: دفعة واحدة بنفس المبلغ.  مرحلة ب: الباقي، ومعاها لحد 3 تحويلات رصيد.
+        MAX_LAG1 = 45
+        for use_tr in (False, True):
+            for r in rows:
+                if r["exact"]:
+                    continue
+                best = None
+                free = [b for b in bts if not b["used"]] if use_tr else []
+                for p in pays:
+                    gap = (p["d"] - r["d"]).days
+                    if p["used"] or gap < 0 or gap > MAX_LAG1:
+                        continue
+                    for n in range(0, min(len(free), 3) + 1):
+                        for sub in combinations(free, n):
+                            tot = p["v"] + sum(b["v"] for b in sub)
+                            diff = tot - r["v"]
+                            tol = max(2.0, abs(r["v"]) * 0.001)
+                            if abs(diff) <= tol and (best is None or abs(diff) < abs(best[2])):
+                                best = (p, sub, diff)
+                if best:
+                    p, sub, diff = best
+                    p["used"] = True
+                    for b in sub:
+                        b["used"] = True
+                    r.update(bank=p["v"], tr=sum(b["v"] for b in sub), pd=p["d"], rem=0.0, exact=True, diff=diff)
+        # ── المرحلة 2أ: الكشف السالب (خصم رجعي مثلاً) بيتخصم من الكشوف اللي بعده بدل ما يستنى دفعة ──
+        debts = []
+        for r in rows:
+            if r["exact"]:
+                continue
+            if r["rem"] < -0.005:
+                debts.append(r)
+            elif r["rem"] > 0.005 and debts:
+                for dr in debts:
+                    if dr["rem"] >= -0.005 or r["rem"] <= 0.005:
+                        continue
+                    a_ = min(r["rem"], -dr["rem"])
+                    r["rem"] -= a_
+                    dr["rem"] += a_
+                    r["absorbed"] = r.get("absorbed", 0.0) + a_
+                    r["note"] = f"اتخصم {r['absorbed']:,.2f} من كشف سالب ({dr['ref'][-8:]})"
+                    if abs(r["rem"]) <= 0.005:
+                        r["rem"] = 0.0
+                    if abs(dr["rem"]) <= 0.005:
+                        dr["rem"] = 0.0
+                        dr["note"] = "كشف سالب اتخصم بالكامل من الكشوف اللي بعده"
+        # ── المرحلة 2ب: توزيع الدفعات الباقية بالترتيب الزمني (الأقدم الأول) — الدفعة بتتوزّع بس على كشف عدّى عليه الفرق المعتاد ──
+        min_lag = MIN_LAG
+        pool = sorted([x for x in pays + bts if not x["used"]], key=lambda x: (x["d"], x["kind"] != "دفعة بنكية"))
+        for p in pool:
+            carry = p["v"]
+            for r in rows:
+                if r["exact"] or r["rem"] <= 0.005 or (p["d"] - r["d"]).days < min_lag or (p["d"] - r["d"]).days > MAX_LAG:
+                    continue
+                tol = max(2.0, abs(r["v"]) * 0.001)
+                take = min(carry, r["rem"])
+                if take <= 0:
+                    break
+                if p["kind"] == "دفعة بنكية":
+                    r["bank"] += take
+                else:
+                    r["tr"] += take
+                r["rem"] -= take
+                carry -= take
+                r["pd"] = p["d"]
+                r["n_pay"] += 1
+                if abs(r["rem"]) <= tol:
+                    r["rem"] = 0.0
+                if carry <= 0.005:
+                    break
+            if carry > 2.0:
+                orphans.append({"المتجر": sname, "التاريخ": p["d"], "النوع": p["kind"] + (" (باقي بعد التوزيع)" if carry < p["v"] - 0.005 else ""), "المبلغ": carry})
+            p["used"] = True
+        for r in rows:
+            exact = r["exact"]
+            if exact:
+                status = "✅ اتحوّل"
+            elif r["rem"] == 0.0 and r["n_pay"]:
+                status = "✅ اتحوّل"
+            elif r["rem"] == 0.0 and r["note"]:
+                status = "✅ اتسوّى بخصم كشف سالب"
+            elif r["rem"] < 0:
+                status = "➖ خصم لسه هيتسوّى من الكشوف الجاية"
+            elif r["n_pay"] and r["rem"] != 0.0:
+                status = "🟡 اتحوّل جزء"
+            else:
+                status = "⏳ لسه ماتحوّلش"
+            diff = r.get("diff", 0.0) if exact else (0.0 if status.startswith("✅") else 0.0)
+            out.append({"المتجر": sname, "الكشف": r["ref"], "تاريخ الكشف": r["d"], "قيمة الكشف": r["v"],
+                        "دفعة بنكية": r["bank"], "تحويل رصيد": r["tr"], "تاريخ الدفع": r["pd"], "الفرق": diff, "الحالة": status,
+                        "المتبقي": r["rem"], "_exact": exact, "_note": r["note"], "_n": r["n_pay"]})
+        for pp in pays:
+            if not pp["used"]:
+                orphans.append({"المتجر": sname, "التاريخ": pp["d"], "النوع": "دفعة بنكية", "المبلغ": pp["v"]})
+        for bb in bts:
+            if not bb["used"]:
+                orphans.append({"المتجر": sname, "التاريخ": bb["d"], "النوع": "تحويل رصيد", "المبلغ": bb["v"]})
+    res = pd.DataFrame(out, columns=cols + ["_exact", "_note", "_n"])
+    # الميعاد المتوقع للكشوف اللي لسه ماتحوّلتش = تاريخ الكشف + الفرق المعتاد (الوسيط) بين الكشف والدفعة (من المطابقات المباشرة بس)
+    lags = [(r["تاريخ الدفع"] - r["تاريخ الكشف"]).days for _, r in res.iterrows()
+            if r["_exact"] and r["تاريخ الدفع"] is not None and not pd.isna(r["تاريخ الدفع"])]
+    lag = int(sorted(lags)[len(lags) // 2]) if lags else 8
+    as_of = df["_d"].max()
+    exp_dates, details = [], []
+    for _, r in res.iterrows():
+        stt = str(r["الحالة"])
+        if stt.startswith("✅"):
+            exp_dates.append(None)
+            if r["_exact"]:
+                d_ = f"اتحوّل {r['دفعة بنكية']:,.2f} بتاريخ {r['تاريخ الدفع']}"
+                if r["تحويل رصيد"]:
+                    d_ += f" + تحويل رصيد {r['تحويل رصيد']:,.2f}"
+            elif r["_note"] and not r["_n"]:
+                d_ = r["_note"]
+            else:
+                d_ = f"اتسدّد على {int(r['_n'])} دفعة (موزّعة بالترتيب الزمني مع كشوف تانية): بنك {r['دفعة بنكية']:,.2f}" + (f" + تحويل رصيد {r['تحويل رصيد']:,.2f}" if r["تحويل رصيد"] else "") + f" — آخرها {r['تاريخ الدفع']}"
+            details.append(d_)
+        elif stt.startswith("➖"):
+            exp_dates.append(None)
+            d_ = f"خصم رجعي مفتوح: فاضل {abs(r['المتبقي']):,.2f} هيتخصم من الكشوف الجاية"
+            details.append(d_)
+        elif stt.startswith("🟡"):
+            exp_dates.append(None)
+            details.append(f"اتسدّد منه {r['دفعة بنكية'] + r['تحويل رصيد']:,.2f} وفاضل {r['المتبقي']:,.2f} (آخر دفعة {r['تاريخ الدفع']})")
+        else:
+            ex = r["تاريخ الكشف"] + _dt.timedelta(days=lag)
+            exp_dates.append(ex)
+            late = (as_of is not None and ex < as_of)
+            details.append(f"لسه ماتحوّلش — متوقع حوالي {ex}" + (" (متأخر عن الميعاد المعتاد ⚠️)" if late else ""))
+    res["الميعاد المتوقع"] = exp_dates
+    res["التفاصيل"] = details
+    res = res.drop(columns=["_exact", "_note", "_n"])
+    res = res.sort_values(["المتجر", "تاريخ الكشف"], ascending=[True, False]).reset_index(drop=True)
+    return res, pd.DataFrame(orphans)
+
+
+# ═══════════════ 🏦 حسابات تريندول (من تاب Trendyol_Finance_API) ═══════════════
+ACCT_TY_NUM = ("debt", "credit", "commissionAmount", "sellerRevenue", "commissionRate")
+_TY_FEE_TYPES = ("DeductionInvoices", "CreditNote")
+_TY_INFO_TYPES = ("Discount", "DiscountCancel", "Coupon", "CouponCancel", "TyDiscount", "TyDiscountCancel", "TyCoupon", "TyCouponCancel")
+
+
+def acct_ty_rows_to_df(raw):
+    """قيم الشيت → DataFrame لتريندول. الأعمدة الرقمية بتتحوّل لأرقام، وlen id مكرر بيتشال (فاتورة العمولة بتظهر مرتين)."""
+    import pandas as pd
+    if not raw or len(raw) < 2:
+        return pd.DataFrame()
+    hdr = [str(h).strip() for h in raw[0]]
+    rows = [list(r) + [""] * (len(hdr) - len(r)) for r in raw[1:] if any(str(c).strip() for c in r)]
+    df = pd.DataFrame([r[:len(hdr)] for r in rows], columns=hdr)
+    for c in ACCT_TY_NUM:
+        if c in df.columns:
+            df[c] = df[c].map(_acct_num)
+    if "id" in df.columns and "_ttype" in df.columns:
+        df["_p"] = (df["_ttype"] != "CommissionInvoice").astype(int)
+        df = df.sort_values("_p", kind="stable").drop_duplicates(["Store", "id"] if "Store" in df.columns else ["id"], keep="first").drop(columns="_p")
+    for c in ("transactionDate", "orderDate", "paymentDate"):
+        if c in df.columns:
+            df["_" + c] = pd.to_datetime(df[c], errors="coerce")
+    for c in ("paymentOrderId",):
+        if c in df.columns:
+            df[c] = df[c].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+    return df.reset_index(drop=True)
+
+
+def _ty_prep(fin, d_from=None, d_to=None):
+    """يضيف _d (تاريخ المعاملة) و _net (الأثر الصافي على مستحقاتك بالإشارة) و _comm (العمولة بالإشارة) و _gross، ويفلتر بالتاريخ."""
+    import numpy as np
+    df = fin.copy()
+    df["_d"] = df["_transactionDate"].dt.date if "_transactionDate" in df.columns else None
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    t = df["_ttype"].astype(str)
+    cr, db = df["credit"], df["debt"]
+    sign = np.where(db > 0, -1.0, np.where(cr > 0, 1.0, 0.0))
+    is_set = df["transactionType"].astype(str).isin(
+        ["Sale", "Return", "Discount", "DiscountCancel", "Coupon", "CouponCancel", "ProvisionPositive", "ProvisionNegative",
+         "ManualRefund", "ManualRefundCancel", "TyDiscount", "TyDiscountCancel", "TyCoupon", "TyCouponCancel"]) | t.isin(
+        ["Sale", "Return", "Discount", "DiscountCancel", "Coupon", "CouponCancel", "ProvisionPositive", "ProvisionNegative",
+         "ManualRefund", "ManualRefundCancel", "TyDiscount", "TyDiscountCancel", "TyCoupon", "TyCouponCancel"])
+    mag = np.where(df["sellerRevenue"] != 0, df["sellerRevenue"], (cr - db).abs())
+    net = np.where(is_set, sign * mag, 0.0)
+    fee = t.isin(_TY_FEE_TYPES)
+    net = np.where(fee, cr - db, net)           # رسوم/غرامات (debt) بتنقص، وإشعارات دائنة (credit) بتزيد
+    # خصومات/كوبونات السلة معلومة بس: اتأكدت إن الدفعة (أمر الدفع) = صافي المبيعات − صافي المرتجعات من غير بنودها
+    info = t.isin(_TY_INFO_TYPES)
+    net = np.where(info, 0.0, net)
+    df["_net"] = net
+    df["_comm"] = np.where(is_set & ~info, sign * df["commissionAmount"], 0.0)
+    df["_gross"] = np.where(is_set, sign * (cr + db), 0.0)
+    return df
+
+
+def acct_ty_summary(fin, d_from=None, d_to=None):
+    """ملخص تريندول: إجماليات + جداول. الصافي = مجموع (صافي البائع) بعد المرتجعات والخصومات والرسوم."""
+    import pandas as pd
+    if fin is None or fin.empty or "_ttype" not in fin.columns:
+        return {"kpi": {}, "df": pd.DataFrame()}
+    df = _ty_prep(fin, d_from, d_to)
+    if df.empty:
+        return {"kpi": {}, "df": df}
+    t = df["_ttype"].astype(str)
+    sale, ret = df[t == "Sale"], df[t == "Return"]
+    disc = df[t.isin(["Discount", "TyDiscount", "Coupon", "TyCoupon"])]
+    disc_c = df[t.isin(["DiscountCancel", "TyDiscountCancel", "CouponCancel", "TyCouponCancel"])]
+    fees = df[t == "DeductionInvoices"]
+    pays = df[t == "PaymentOrder"]
+    k = {
+        "sales_n": int(len(sale)), "sales_gross": float(sale["credit"].sum()),
+        "returns_n": int(len(ret)), "returns_gross": float(ret["debt"].sum()),
+        "discount": float(disc["debt"].sum() - disc_c["credit"].sum()),
+        "commission": float(df["_comm"].sum()),
+        "fees": float(fees["debt"].sum() - fees["credit"].sum()),
+        "credit_notes": float(df[t == "CreditNote"]["_net"].sum()),
+        "net": float(df["_net"].sum()),
+        "paid": float(-pays["debt"].sum()),
+        "pays_n": int(len(pays)),
+    }
+    k["balance"] = k["net"] - k["paid"]
+    daily = df[df["_net"] != 0].groupby("_d").agg(**{"صافي": ("_net", "sum"), "عمولة": ("_comm", "sum")}).reset_index().rename(columns={"_d": "التاريخ"})
+    return {"kpi": k, "df": df, "daily": daily}
+
+
+def acct_ty_recon(fin):
+    """تسوية: كل أمر دفع (PaymentOrder) مقابل مجموع الصفوف المربوطة بيه (paymentOrderId). الصفوف اللي ماليهاش أمر دفع = لسه ماتدفعتش.
+    يرجع (جدول الدفعات، جدول غير المدفوع حسب أسبوع الدفع المتوقع، إجمالي غير المدفوع، عدده)."""
+    import pandas as pd
+    if fin is None or fin.empty or "_ttype" not in fin.columns:
+        return pd.DataFrame(), pd.DataFrame(), 0.0, 0
+    df = _ty_prep(fin)
+    t = df["_ttype"].astype(str)
+    pays = df[t == "PaymentOrder"].copy()
+    body = df[(t != "PaymentOrder") & (t != "CommissionInvoice")]
+    linked = body[body["paymentOrderId"].astype(str).str.strip().isin(["", "nan", "None", "0"]) == False]
+    g = linked.groupby("paymentOrderId")
+    s_net = g["_net"].sum()
+    s_n = g.size()
+    out = []
+    for _, p in pays.sort_values("_transactionDate").iterrows():
+        pid = str(p["paymentOrderId"]).strip() or str(p["id"]).strip()
+        amt = float(-p["debt"])
+        ln = float(s_net.get(pid, 0.0))
+        n = int(s_n.get(pid, 0))
+        diff = amt - ln
+        tol = max(2.0, abs(amt) * 0.005)
+        if n == 0:
+            stt = "ℹ️ صفوفها قبل بداية السحب"
+        elif abs(diff) <= tol:
+            stt = "✅ مطابقة"
+        else:
+            stt = "⚠️ فرق (غالباً صفوف قبل بداية السحب)"
+        out.append({"المتجر": p.get("Store", ""), "أمر الدفع": pid, "تاريخ التحويل": str(p["_transactionDate"])[:10], "المبلغ المحوّل": amt,
+                    "مجموع الصفوف المربوطة": ln, "عدد الصفوف": n, "الفرق": diff, "الحالة": stt})
+    rc = pd.DataFrame(out)
+    un = body[body["paymentOrderId"].astype(str).str.strip().isin(["", "nan", "None", "0"]) & (body["_net"] != 0)]
+    unpaid_total, unpaid_n = float(un["_net"].sum()), int(len(un))
+    if un.empty:
+        return rc, pd.DataFrame(), 0.0, 0
+    u = un.copy()
+    pd_ = u["_paymentDate"].dt.date if "_paymentDate" in u.columns else u["_d"]
+    u["_wk"] = pd.to_datetime(pd_, errors="coerce").dt.to_period("W-WED").dt.end_time.dt.date
+    ug = u.groupby("_wk").agg(**{"عدد الصفوف": ("_net", "size"), "صافي مستحق": ("_net", "sum")}).reset_index().rename(columns={"_wk": "أقرب أربعاء متوقع للدفع"})
+    return rc, ug, unpaid_total, unpaid_n
+
+
+def acct_ty_profit(fin, d_from=None, d_to=None, cost_fn=None, name_fn=None, vat=1.0):
+    """ربحية كل منتج (Barcode). الصافي بعد الرسوم = مجموع صافي البائع (مبيعات − مرتجعات) بعد العمولة.
+    cost_fn(barcode_up) -> تكلفة الوحدة أو None. الربح = الصافي − (التكلفة × الكمية الصافية). الرسوم/الغرامات على الفواتير مش على منتج فمش داخلة."""
+    import pandas as pd
+    if fin is None or fin.empty or "_ttype" not in fin.columns:
+        return pd.DataFrame()
+    df = _ty_prep(fin, d_from, d_to)
+    it = df[df["barcode"].astype(str).str.strip().ne("") & df["_ttype"].isin(
+        ["Sale", "Return", "Discount", "DiscountCancel", "Coupon", "CouponCancel", "TyDiscount", "TyDiscountCancel", "TyCoupon", "TyCouponCancel"])]
+    if it.empty:
+        return pd.DataFrame()
+    it = it.assign(_sold=(it["_ttype"] == "Sale").astype(int), _ret=(it["_ttype"] == "Return").astype(int),
+                   _sales=it["credit"].where(it["_ttype"] == "Sale", 0.0), _retamt=it["debt"].where(it["_ttype"] == "Return", 0.0),
+                   _dsc=(it["debt"] - it["credit"]).where(~it["_ttype"].isin(["Sale", "Return"]), 0.0))
+    g = it.groupby("barcode").agg(**{"المنتج": ("description", "first"), "مبيع": ("_sold", "sum"), "مرتجع": ("_ret", "sum"),
+                                     "إجمالي المبيعات": ("_sales", "sum"), "قيمة المرتجع": ("_retamt", "sum"),
+                                     "العمولة": ("_comm", "sum"), "الصافي بعد الرسوم": ("_net", "sum")}).reset_index().rename(columns={"barcode": "Barcode"})
+    if vat and vat > 1:                      # بدون الضريبة: المبيعات والمرتجع والعمولة والصافي ÷ 1.15 (التكلفة زي ما هي)
+        for _c in ("إجمالي المبيعات", "قيمة المرتجع", "العمولة", "الصافي بعد الرسوم"):
+            g[_c] = g[_c] / vat
+    g["صافي الكمية"] = g["مبيع"] - g["مرتجع"]
+    costs, missing, names = [], [], []
+    for _, r in g.iterrows():
+        bu = str(r["Barcode"]).strip().upper()
+        c = cost_fn(bu) if cost_fn else None
+        missing.append(c is None)
+        costs.append(float(c) if c is not None else 0.0)
+        nm = name_fn(bu) if name_fn else None
+        names.append(nm or r["المنتج"])
+    g["المنتج"] = names
+    g["تكلفة الوحدة"] = costs
+    g["إجمالي التكلفة"] = g["تكلفة الوحدة"] * g["صافي الكمية"]
+    g["الربح"] = g["الصافي بعد الرسوم"] - g["إجمالي التكلفة"]
+    base = g["إجمالي المبيعات"] - g["قيمة المرتجع"]
+    g["هامش %"] = (g["الربح"] / base.where(base != 0)).fillna(0) * 100
+    g["تكلفة ناقصة"] = missing
+    return g.sort_values(["صافي الكمية", "الربح"], ascending=False).reset_index(drop=True)
+
+
+def acct_ty_fees(fin, d_from=None, d_to=None):
+    """فواتير الخصم (غرامات/رسوم) وفواتير العمولة الشهرية — كمعلومة."""
+    import pandas as pd
+    if fin is None or fin.empty or "_ttype" not in fin.columns:
+        return pd.DataFrame(), pd.DataFrame()
+    df = _ty_prep(fin, d_from, d_to)
+    t = df["_ttype"].astype(str)
+    f = df[t.isin(["DeductionInvoices", "CreditNote"])]
+    ff = pd.DataFrame({"التاريخ": f["_d"], "الفاتورة": f["id"], "النوع": f["transactionType"].astype(str).str.replace(r"\s+", " ", regex=True).str[:70],
+                       "الوصف": f["description"].astype(str).str[:80], "المبلغ": f["debt"] - f["credit"],
+                       "أمر الدفع": f["paymentOrderId"]}) if not f.empty else pd.DataFrame()
+    c = df[t == "CommissionInvoice"]
+    cc = pd.DataFrame({"التاريخ": c["_d"], "الفاتورة": c["id"], "الوصف": c["description"].astype(str).str[:80], "المبلغ": c["debt"]}) if not c.empty else pd.DataFrame()
+    return ff, cc
+
+
+# ══════════════════════════════════════════════
+# حسابات أمازون (SP-API) — تاب Amazon_Finance_API + Amazon_Payouts_API
+# ══════════════════════════════════════════════
+AMZ_LOCAL_UTC_OFFSET_H = 3   # توقيت التخزين في Neon (السعودية) مقابل UTC
+ACCT_AMZ_NUM = ("qty", "product_charges", "shipping", "promo", "commission", "fba_fee", "other_fees", "total", "counted")
+
+
+def acct_amz_rows_to_df(raw):
+    """قيم تاب Amazon_Finance_API → DataFrame. counted=1 يعني الصف بيتحسب في المبيعات (الإفراج المكرر counted=0)."""
+    import pandas as pd
+    if not raw or len(raw) < 2:
+        return pd.DataFrame()
+    hdr = [str(h).strip() for h in raw[0]]
+    rows = [list(r) + [""] * (len(hdr) - len(r)) for r in raw[1:] if any(str(c).strip() for c in r)]
+    df = pd.DataFrame([r[:len(hdr)] for r in rows], columns=hdr)
+    for c in ACCT_AMZ_NUM:
+        if c in df.columns:
+            df[c] = df[c].map(_acct_num)
+    for c in ("Store", "type", "status", "order_id", "group_id", "sku", "asin", "pay_group", "title"):
+        if c in df.columns:
+            df[c] = df[c].astype(str).replace("nan", "").str.strip()
+    df["_posted"] = pd.to_datetime(df["posted"], errors="coerce")
+    # المخزّن بتوقيت السعودية (UTC+3)؛ المحاسب بيقسم الأيام/الشهور بتوقيت UTC فنطرح 3 ساعات عشان الأرقام تتطابق معاه
+    df["_d"] = (df["_posted"] - pd.Timedelta(hours=AMZ_LOCAL_UTC_OFFSET_H)).dt.date
+    df["_pay"] = pd.to_datetime(df["pay_date"], errors="coerce") if "pay_date" in df.columns else pd.NaT
+    return df.reset_index(drop=True)
+
+
+def acct_amz_groups_to_df(raw):
+    import pandas as pd
+    if not raw or len(raw) < 2:
+        return pd.DataFrame()
+    hdr = [str(h).strip() for h in raw[0]]
+    rows = [list(r) + [""] * (len(hdr) - len(r)) for r in raw[1:] if any(str(c).strip() for c in r)]
+    df = pd.DataFrame([r[:len(hdr)] for r in rows], columns=hdr)
+    for c in ("total", "begin_balance", "released_sum", "released_n"):
+        if c in df.columns:
+            df[c] = df[c].map(lambda v: _acct_num(v) if str(v).strip() != "" else None)
+    return df.reset_index(drop=True)
+
+
+def _amz_counted(fin, d_from=None, d_to=None):
+    df = fin[(fin["counted"] == 1) & (fin["type"] != "Transfer")]
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    return df
+
+
+def acct_amz_summary(fin, d_from=None, d_to=None):
+    """ملخص أمازون للفترة: مبيعات/مرتجعات/عمولة/رسوم FBA/إعلانات/رسوم خدمات/صافي. الصافي = مجموع totalAmount للصفوف المحسوبة (counted)."""
+    import pandas as pd
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return {"kpi": {}, "df": pd.DataFrame()}
+    df = _amz_counted(fin, d_from, d_to)
+    if df.empty:
+        return {"kpi": {}, "df": df}
+    sh, rf = df[df["type"] == "Shipment"], df[df["type"] == "Refund"]
+    ad, sv, aj = df[df["type"] == "ProductAdsPayment"], df[df["type"] == "ServiceFee"], df[df["type"] == "Adjustment"]
+    pr = pd.concat([sh, rf])
+    units = float(sh["qty"].where(sh["qty"] > 0, 1.0).sum())
+    k = {
+        "sales_n": int(units), "sales_gross": float(sh["product_charges"].sum()),
+        "shipping": float(sh["shipping"].sum() + rf["shipping"].sum()),
+        "promo": float(-(sh["promo"].sum() + rf["promo"].sum())),
+        "returns_n": int(len(rf)), "returns_gross": float(-rf["product_charges"].sum()),
+        "commission": float(-pr["commission"].sum()), "fba_fee": float(-pr["fba_fee"].sum()),
+        "other_fees": float(-pr["other_fees"].sum()),
+        "ads": float(-ad["total"].sum()), "service_fees": float(-sv["total"].sum()), "adjust": float(aj["total"].sum()),
+        "net": float(df["total"].sum()),
+    }
+    daily = df.groupby("_d").agg(**{"صافي": ("total", "sum"), "عمولة": ("commission", "sum")}).reset_index().rename(columns={"_d": "التاريخ"})
+    daily["عمولة"] = -daily["عمولة"]
+    return {"kpi": k, "df": df, "daily": daily}
+
+
+def acct_amz_recon(fin, groups):
+    """تسوية الدفعات: مجموع صفوف RELEASED في كل مجموعة تسوية مقابل المبلغ المحوّل (financialEventGroups).
+    يرجع (جدول الدفعات, جدول المحجوز حسب أسبوع الشحن, ملخص: paid/open/held بالمبالغ والعدد). المحجوز = صفوف لسه ماتفرجش عنها."""
+    import pandas as pd
+    empty = (pd.DataFrame(), pd.DataFrame(), {"paid": 0.0, "open": 0.0, "held": 0.0, "held_n": 0, "open_n": 0, "paid_n": 0})
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return empty
+    if groups is not None and not groups.empty and "released_sum" in groups.columns:
+        # الشيت فيه الصفوف المحسوبة بس، فمجموع الإفراج لكل دفعة جاي جاهز من تاب Amazon_Payouts_API
+        sums = groups[["Store", "group_id", "released_sum", "released_n"]].rename(columns={"released_sum": "_s", "released_n": "_n"}).fillna(0.0)
+    else:
+        rel = fin[(fin["status"] == "RELEASED") & (fin["type"] != "Transfer")]
+        sums = rel.groupby(["Store", "group_id"]).agg(_s=("total", "sum"), _n=("total", "size")).reset_index() if not rel.empty else pd.DataFrame(columns=["Store", "group_id", "_s", "_n"])
+    gmap = {}
+    if groups is not None and not groups.empty:
+        for _, g in groups.iterrows():
+            gmap[(str(g.get("Store", "")), str(g["group_id"]))] = g
+    first_d = fin["_d"].dropna().min()
+    out, paid, opn, paid_n, open_n = [], 0.0, 0.0, 0, 0
+    for _, r in sums.iterrows():
+        g = gmap.get((r["Store"], r["group_id"]))
+        done = g is not None and str(g.get("transfer_status", "")).lower() == "succeeded"
+        if done:
+            paid += float(r["_s"]); paid_n += int(r["_n"])
+        else:
+            opn += float(r["_s"]); open_n += int(r["_n"])
+    seen = set()
+    for _, g in (groups.iterrows() if groups is not None and not groups.empty else []):
+        key = (str(g.get("Store", "")), str(g["group_id"]))
+        sm = sums[(sums["Store"] == key[0]) & (sums["group_id"] == key[1])]
+        s_, n_ = (float(sm["_s"].iloc[0]), int(sm["_n"].iloc[0])) if not sm.empty else (0.0, 0)
+        done = str(g.get("transfer_status", "")).lower() == "succeeded"
+        tot = g.get("total")
+        if not done:
+            stt, amt_, diff = "⏳ مفتوحة — هتتحوّل لما تتقفل", s_, None
+        else:
+            amt_ = float(tot) if tot is not None else 0.0
+            diff = amt_ - s_
+            try:
+                gs = pd.to_datetime(g["start"]).date()
+            except Exception:
+                gs = None
+            if gs is not None and first_d is not None and gs < first_d:
+                stt = "ℹ️ بدأت قبل بداية السحب"
+            elif abs(diff) <= max(1.0, abs(amt_) * 0.001):
+                stt = "✅ مطابقة"
+            else:
+                stt = "⚠️ فرق"
+        out.append({"المتجر": key[0], "الدفعة": key[1][:8], "من": g.get("start", ""), "إلى": g.get("end", "") or "—", "تاريخ التحويل": g.get("transfer_date", "") or "—",
+                    "المبلغ المحوّل / المتوقع": amt_, "مجموع الصفوف (RELEASED)": s_, "عدد الصفوف": n_, "الفرق": diff, "الحالة": stt})
+    rc = pd.DataFrame(out)
+    held = fin[(fin["counted"] == 1) & (fin["type"] != "Transfer") & (fin["pay_group"] == "")]
+    hg = pd.DataFrame()
+    if not held.empty:
+        h = held.copy()
+        h["_wk"] = pd.to_datetime(h["_d"], errors="coerce").dt.to_period("W-SUN").dt.start_time.dt.date
+        hg = h.groupby("_wk").agg(**{"عدد الصفوف": ("total", "size"), "صافي محجوز": ("total", "sum"), "أقدم شحنة": ("_d", "min")}).reset_index().rename(columns={"_wk": "أسبوع الشحن"})
+        hg = hg.sort_values("أسبوع الشحن")
+    kp = {"paid": paid, "open": opn, "held": float(held["total"].sum()) if not held.empty else 0.0, "held_n": int(len(held)), "open_n": open_n, "paid_n": paid_n}
+    return rc, hg, kp
+
+
+AMZ_VAT = 0.15   # ضريبة القيمة المضافة — المحاسب بيحسب صافي المبيعات = المقبوض ÷ 1.15
+
+
+def acct_amz_profit(fin, d_from=None, d_to=None, cost_fn=None, vat=AMZ_VAT):
+    """ربحية كل منتج (ASIN): الصافي بعد الرسوم (إجمالي المعاملة) − (تكلفة الوحدة × صافي الكمية).
+    cost_fn(sku_up, asin_up) -> تكلفة الوحدة أو None. الإعلانات ورسوم التخزين مش على منتج فمش داخلة."""
+    import pandas as pd
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return pd.DataFrame()
+    df = _amz_counted(fin, d_from, d_to)
+    it = df[df["type"].isin(["Shipment", "Refund"]) & (df["asin"] != "")]
+    if it.empty:
+        return pd.DataFrame()
+    it = it.assign(_sold=it["qty"].where((it["type"] == "Shipment") & (it["qty"] > 0), 1.0).where(it["type"] == "Shipment", 0.0),
+                   _ret=it["qty"].abs().where((it["type"] == "Refund") & (it["qty"].abs() > 0), 1.0).where(it["type"] == "Refund", 0.0),   # كمية المرتجع الحقيقية (زي المحاسب)
+                   _sales=it["product_charges"].where(it["type"] == "Shipment", 0.0),
+                   _retamt=(-it["product_charges"]).where(it["type"] == "Refund", 0.0),
+                   _fees=-(it["commission"] + it["fba_fee"] + it["other_fees"]))
+    g = it.groupby("asin").agg(**{"المنتج": ("title", "first"), "SKU": ("sku", "first"), "مبيع": ("_sold", "sum"), "مرتجع": ("_ret", "sum"),
+                                  "إجمالي المبيعات": ("_sales", "sum"), "قيمة المرتجع": ("_retamt", "sum"), "العمولة": ("commission", lambda s: -s.sum()),
+                                  "رسوم FBA": ("fba_fee", lambda s: -s.sum()), "باقي الرسوم": ("other_fees", lambda s: -s.sum()),
+                                  "الصافي بعد الرسوم": ("total", "sum")}).reset_index().rename(columns={"asin": "ASIN"})
+    g["صافي الكمية"] = g["مبيع"] - g["مرتجع"]
+    costs, missing = [], []
+    for _, r in g.iterrows():
+        c = cost_fn(str(r["SKU"]).strip().upper(), str(r["ASIN"]).strip().upper()) if cost_fn else None
+        missing.append(c is None)
+        costs.append(float(c) if c is not None else 0.0)
+    g["تكلفة الوحدة"] = costs
+    g["إجمالي التكلفة"] = g["تكلفة الوحدة"] * g["صافي الكمية"]
+    g["صافي المبيعات (بدون ضريبة)"] = g["الصافي بعد الرسوم"] / (1.0 + vat)     # زي المحاسب
+    g["الربح"] = g["صافي المبيعات (بدون ضريبة)"] - g["إجمالي التكلفة"]
+    base = (g["إجمالي المبيعات"] - g["قيمة المرتجع"]) / (1.0 + vat)
+    g["هامش %"] = (g["الربح"] / base.where(base != 0)).fillna(0) * 100
+    g["تكلفة ناقصة"] = missing
+    return g.sort_values(["صافي الكمية", "الربح"], ascending=False).reset_index(drop=True)
+
+
+def acct_amz_account_items(fin, d_from=None, d_to=None, vat=AMZ_VAT):
+    """بنود الحساب اللي مش على منتج (إعلانات، تخزين وخدمات، تسويات، أخرى) بدون ضريبة زي المحاسب.
+    يرجع (إجمالي بدون ضريبة, DataFrame تفصيل حسب النوع)."""
+    import pandas as pd
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return 0.0, pd.DataFrame()
+    df = _amz_counted(fin, d_from, d_to)
+    df = df[~df["type"].isin(["Shipment", "Refund"])]
+    if df.empty:
+        return 0.0, pd.DataFrame()
+    g = df.groupby("type").agg(**{"عدد": ("total", "size"), "المبلغ (شامل الضريبة)": ("total", "sum")}).reset_index().rename(columns={"type": "النوع"})
+    g["المبلغ (بدون ضريبة)"] = g["المبلغ (شامل الضريبة)"] / (1.0 + vat)
+    return float(g["المبلغ (بدون ضريبة)"].sum()), g
+
+
+def acct_amz_fees(fin, d_from=None, d_to=None):
+    """الإعلانات (ProductAdsPayment) ورسوم الخدمات (تخزين/اشتراك…) كمعلومة — مش على منتج."""
+    import pandas as pd
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return pd.DataFrame(), pd.DataFrame()
+    df = _amz_counted(fin, d_from, d_to)
+    a = df[df["type"] == "ProductAdsPayment"]
+    s = df[df["type"] == "ServiceFee"]
+    ad = pd.DataFrame({"التاريخ": a["_d"], "المتجر": a["Store"], "المبلغ": -a["total"]}) if not a.empty else pd.DataFrame()
+    sv = pd.DataFrame({"التاريخ": s["_d"], "المتجر": s["Store"], "الوصف": s["title"].str[:80], "المبلغ": -s["total"]}) if not s.empty else pd.DataFrame()
+    return ad, sv
+
+
+ACCT_AMZ_ORD_NUM = ("quantity", "item-price", "item-tax", "shipping-price", "item-promotion-discount", "ship-promotion-discount")
+
+
+def acct_amz_orders_to_df(raw):
+    """تاب Amazon_Orders_API → DataFrame (صف لكل صنف في الأوردر)."""
+    import pandas as pd
+    if not raw or len(raw) < 2:
+        return pd.DataFrame()
+    hdr = [str(h).strip() for h in raw[0]]
+    rows = [list(r) + [""] * (len(hdr) - len(r)) for r in raw[1:] if any(str(c).strip() for c in r)]
+    df = pd.DataFrame([r[:len(hdr)] for r in rows], columns=hdr)
+    for c in ACCT_AMZ_ORD_NUM:
+        if c in df.columns:
+            df[c] = df[c].map(_acct_num)
+    for c in ("Store", "amazon-order-id", "order-status", "item-status", "sku", "asin", "fulfillment-channel"):
+        if c in df.columns:
+            df[c] = df[c].astype(str).replace("nan", "").str.strip()
+    df["_purchase"] = pd.to_datetime(df["purchase-date"], errors="coerce")
+    df["_d"] = df["_purchase"].dt.date
+    return df.reset_index(drop=True)
+
+
+def _amz_ord_label(item_status, order_status, refunded):
+    s = (str(item_status) or str(order_status)).strip().lower() or str(order_status).strip().lower()
+    if "cancel" in s:
+        return "❌ ملغي"
+    if refunded:
+        return "↩️ مرتجع"
+    if "pending" in s or "unship" in s:
+        return "🆕 جديد (لسه ماتشحنش)"
+    if "shipping" in s:
+        return "🚚 جاري الشحن"
+    if "ship" in s or "deliver" in s:
+        return "✅ اتشحن"
+    return "❔ " + (s or "غير معروف")
+
+
+def acct_amz_orders_view(orders, fin, d_from=None, d_to=None):
+    """حالة كل أوردر: جديد / جاري الشحن / اتشحن / ملغي / مرتجع (المرتجع من المالية: أوردر عليه Refund) + حالة الفلوس (محجوز / اتفرج عنه).
+    يرجع (ملخص الحالات, التفاصيل)."""
+    import pandas as pd
+    if orders is None or orders.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    df = orders.copy()
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    refunded, held, released = set(), set(), set()
+    if fin is not None and not fin.empty and "counted" in fin.columns:
+        c = fin[(fin["counted"] == 1) & (fin["order_id"] != "")]
+        refunded = set(c[c["type"] == "Refund"]["order_id"])
+        sh = c[c["type"] == "Shipment"]
+        held = set(sh[sh["pay_group"] == ""]["order_id"])
+        released = set(sh[sh["pay_group"] != ""]["order_id"])
+    oid = df["amazon-order-id"]
+    df["الحالة"] = [_amz_ord_label(i, o, x in refunded) for i, o, x in zip(df.get("item-status", ""), df.get("order-status", ""), oid)]
+    df["الفلوس"] = ["🔒 محجوز" if x in held else ("🏦 اتفرج عنه" if x in released else "—") for x in oid]
+    amt = df["item-price"] if "item-price" in df.columns else 0.0
+    df["_amt"] = amt
+    s = df.groupby("الحالة").agg(**{"عدد الأصناف": ("amazon-order-id", "size"), "عدد الأوردرات": ("amazon-order-id", "nunique"), "قيمة (سعر البيع)": ("_amt", "sum")}).reset_index()
+    s = s.sort_values("عدد الأصناف", ascending=False).reset_index(drop=True)
+    return s, df
+
+
+def acct_amz_com(fin, d_from=None, d_to=None, orders=None, channel="all"):
+    """عمولة وتوصيل (FBA) كل منتج من الدفتر الفعلي — زي COM_API في نون لكن محسوبة من أرقام أمازون الحقيقية.
+    عمولة % = عمولة ÷ سعر المنتج، توصيل/وحدة = رسوم FBA ÷ القطع المباعة، الصافي/وحدة بعد الرسوم (مرتجعات داخلة)."""
+    import pandas as pd
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return pd.DataFrame()
+    df = _amz_counted(fin, d_from, d_to)
+    sh = df[(df["type"] == "Shipment") & (df["asin"] != "")]
+    if sh.empty:
+        return pd.DataFrame()
+    # نوع التنفيذ: من تقرير الأوردرات (Amazon = FBA تخزين أمازون / Merchant = عادي)، وإلا من وجود رسوم FBA على الصف
+    fba = sh["fba_fee"] != 0
+    if orders is not None and not orders.empty and "fulfillment-channel" in orders.columns and "amazon-order-id" in orders.columns:
+        ch = orders.drop_duplicates("amazon-order-id").set_index("amazon-order-id")["fulfillment-channel"].astype(str).str.lower()
+        known = sh["order_id"].map(ch)
+        fba = fba.where(known.isna(), known.str.startswith("amazon"))
+    if channel == "FBA":
+        sh = sh[fba]
+    elif channel == "FBM":
+        sh = sh[~fba]
+    if sh.empty:
+        return pd.DataFrame()
+    sh = sh.assign(_q=sh["qty"].where(sh["qty"] > 0, 1.0))
+    g = sh.groupby("asin").agg(SKU=("sku", "first"), المنتج=("title", "first"), قطع=("_q", "sum"), مبيعات=("product_charges", "sum"),
+                              عمولة=("commission", lambda s: -s.sum()), توصيل=("fba_fee", lambda s: -s.sum()),
+                              تانية=("other_fees", lambda s: -s.sum())).reset_index().rename(columns={"asin": "ASIN"})
+    g["متوسط سعر البيع"] = g["مبيعات"] / g["قطع"].where(g["قطع"] != 0)
+    g["عمولة %"] = (g["عمولة"] / g["مبيعات"].where(g["مبيعات"] != 0)).fillna(0) * 100
+    g["عمولة/وحدة"] = (g["عمولة"] / g["قطع"].where(g["قطع"] != 0)).fillna(0)
+    g["توصيل FBA/وحدة"] = (g["توصيل"] / g["قطع"].where(g["قطع"] != 0)).fillna(0)
+    g["رسوم تانية/وحدة"] = (g["تانية"] / g["قطع"].where(g["قطع"] != 0)).fillna(0)
+    g["إجمالي الرسوم/وحدة"] = g["عمولة/وحدة"] + g["توصيل FBA/وحدة"] + g["رسوم تانية/وحدة"]
+    g["إجمالي الرسوم %"] = (g["إجمالي الرسوم/وحدة"] / g["متوسط سعر البيع"].where(g["متوسط سعر البيع"] != 0)).fillna(0) * 100
+    g["صافي/وحدة بعد الرسوم"] = g["متوسط سعر البيع"].fillna(0) - g["إجمالي الرسوم/وحدة"]
+    return g.sort_values("قطع", ascending=False).reset_index(drop=True)
+
+
+def get_com_map_amz(fin, d_from=None, d_to=None, include_sku=True):
+    """{ASIN أو SKU (upper) → {delivery, commission_pct}} بنفس مفاتيح get_com_map بتاعة نون عشان تتوصّل بنفس الأماكن."""
+    c = acct_amz_com(fin, d_from, d_to)
+    m = {}
+    for _, r in c.iterrows():
+        d = {"delivery": float(r["توصيل FBA/وحدة"]), "commission_pct": float(r["عمولة %"]),
+             "delivery_fbn": None, "commission_pct_fbn": None, "delivery_fbb": None, "commission_pct_fbb": None}
+        m[str(r["ASIN"]).strip().upper()] = d
+        if include_sku and str(r["SKU"]).strip():
+            m.setdefault(str(r["SKU"]).strip().upper(), d)
+    return m
+
+
+def _com_finish(g):
+    """يكمّل جدول عمولة/توصيل: أعمدة % ولكل وحدة والصافي — مشترك بين نون وتريندول (أمازون ليه نسخته)."""
+    q = g["قطع"].where(g["قطع"] != 0)
+    g["متوسط سعر البيع"] = g["مبيعات"] / q
+    g["عمولة %"] = (g["عمولة"] / g["مبيعات"].where(g["مبيعات"] != 0)).fillna(0) * 100
+    g["عمولة/وحدة"] = (g["عمولة"] / q).fillna(0)
+    g["توصيل/وحدة"] = (g["توصيل"] / q).fillna(0)
+    g["رسوم تانية/وحدة"] = (g["تانية"] / q).fillna(0)
+    g["إجمالي الرسوم/وحدة"] = g["عمولة/وحدة"] + g["توصيل/وحدة"] + g["رسوم تانية/وحدة"]
+    g["إجمالي الرسوم %"] = (g["إجمالي الرسوم/وحدة"] / g["متوسط سعر البيع"].where(g["متوسط سعر البيع"] != 0)).fillna(0) * 100
+    g["صافي/وحدة بعد الرسوم"] = g["متوسط سعر البيع"].fillna(0) - g["إجمالي الرسوم/وحدة"]
+    return g.sort_values("قطع", ascending=False).reset_index(drop=True)
+
+
+def _noon_items(fin, orders=None):
+    """كل صنف مبيع في دفتر نون بنفس منطق تاب COM_API (build_com في بوت نون) بالظبط:
+      • التوصيل = Fulfilment & Logistics + Shipping Credits + Other Order Fees + Order Subsidies (شاملة الضريبة) على صف الصنف لو سالب.
+      • لو الصنف مالوش رسوم على صفه (الغالب في FBB): بنقسم رسوم الأوردر (الصفوف اللي من غير SKU) على عدد أصناف الأوردر.
+      • مكتمل = فيه عمولة (Referral Fee) وتوصيل. المرتجعات (Net سالب) مش بتتحسب بيع.
+      • نوع التنفيذ من تاب الأوردرات: is_fulfilled_by_noon = true → FBN، false → FBB (بالـ Item Nr، وإلا بالأوردر لو كل أصنافه نفس النوع).
+    بيرجع DataFrame: SKU, Partner SKU, المنتج, net, ref, dlv (تكلفة موجبة), own (التوصيل على صف الصنف نفسه؟), date, tdate, model, complete."""
+    import pandas as pd
+    need = ["Transaction Type", "Order Nr", "Item Nr", "SKUs", "Partner SKUs", "Title", "Net Proceeds", "Referral Fee including VAT",
+            "Fullfilment & Logistics Fees including VAT", "Other Order Fees including VAT"]
+    if fin is None or fin.empty or any(c not in fin.columns for c in need):
+        return pd.DataFrame()
+    opt = [c for c in ("Shipping Credits including VAT", "Order Subsidies including VAT", "Order Date", "Transaction Date", "Store") if c in fin.columns]
+    cols = list(dict.fromkeys(need + opt))
+    t = fin.loc[fin["Transaction Type"].astype(str).str.strip().str.lower().isin(["order", "order_update"]), cols]
+    if t.empty:
+        return pd.DataFrame()
+
+    def num(c):
+        return pd.to_numeric(t[c], errors="coerce").fillna(0.0) if c in t.columns else 0.0
+    fee = (num("Fullfilment & Logistics Fees including VAT") + num("Shipping Credits including VAT")
+           + num("Other Order Fees including VAT") + num("Order Subsidies including VAT"))
+    sku = t["SKUs"].astype(str).str.split(",").str[0].str.strip().str.upper()
+    on = t["Order Nr"].astype(str).str.strip()
+    has_store = "Store" in t.columns
+    skey = (t["Store"].astype(str).str.strip() + "|" + on) if has_store else on
+    net = num("Net Proceeds")
+    ref = num("Referral Fee including VAT")
+    # رسوم على مستوى الأوردر (صفوف من غير SKU)
+    og = (sku == "") & (fee < 0) & (on != "")
+    order_fee = fee[og].groupby(skey[og]).sum()
+    ism = (sku != "") & (net > 0) & (ref < 0)
+    it = pd.DataFrame({
+        "SKU": sku[ism], "Partner SKU": t.loc[ism, "Partner SKUs"].astype(str), "المنتج": t.loc[ism, "Title"].astype(str),
+        "net": net[ism], "ref": -ref[ism], "_fee": fee[ism], "own": fee[ism] < 0, "order": on[ism], "_key": skey[ism], "_item": t.loc[ism, "Item Nr"].astype(str).str.strip(),
+        "tdate": t.loc[ism, "Transaction Date"].astype(str).str[:10] if "Transaction Date" in t.columns else "",
+        "date": (t.loc[ism, "Order Date"].astype(str).str[:10] if "Order Date" in t.columns else
+                 (t.loc[ism, "Transaction Date"].astype(str).str[:10] if "Transaction Date" in t.columns else "")),
+    })
+    if it.empty:
+        return pd.DataFrame()
+    n_fin = it.groupby("_key")["SKU"].transform("size")
+    cnt = n_fin
+    om = im = None
+    if orders is not None and not orders.empty and "item_nr" in orders.columns and "order_nr" in orders.columns:
+        o_ = orders.loc[:, ~orders.columns.duplicated()]
+        ocols = [c for c in ("Store", "order_nr", "item_nr", "sku", "is_fulfilled_by_noon") if c in o_.columns]
+        o_ = o_[ocols].copy()
+        o_["order_nr"] = o_["order_nr"].astype(str).str.strip()
+        o_["item_nr"] = o_["item_nr"].astype(str).str.strip()
+        ok = (o_["Store"].astype(str).str.strip() + "|" + o_["order_nr"]) if (has_store and "Store" in o_.columns) else o_["order_nr"]
+        if "sku" in o_.columns:
+            with_sku = o_["sku"].astype(str).str.strip() != ""
+            cnt_o = with_sku.groupby(ok).sum()
+            cnt = it["_key"].map(cnt_o).where(lambda x: x > 0).fillna(n_fin)
+        if "is_fulfilled_by_noon" in o_.columns:
+            fb = o_["is_fulfilled_by_noon"].astype(str).str.strip().str.lower().eq("true")
+            im = fb.groupby(o_["item_nr"]).first()
+            nun = fb.groupby(ok).nunique()
+            first = fb.groupby(ok).first()
+            om = first[nun == 1]
+    ofee = it["_key"].map(order_fee)
+    dlv = it["_fee"].where(it["_fee"] < 0, ofee / cnt.clip(lower=1))
+    dlv = dlv.where((it["_fee"] < 0) | (ofee.fillna(0) != 0))       # مفيش رسوم لا على الصنف ولا على الأوردر → ناقص
+    it["dlv"] = -dlv
+    it["complete"] = dlv.notna()
+    model = pd.Series([None] * len(it), index=it.index, dtype=object)
+    if im is not None:
+        m1 = it["_item"].map(im)
+        m2 = it["_key"].map(om) if om is not None else pd.Series([None] * len(it), index=it.index)
+        fbv = m1.where(m1.notna(), m2)
+        model = fbv.map(lambda v: None if v is None or v != v else ("FBN" if bool(v) else "FBB"))
+    it["model"] = model
+    return it.rename(columns={"_item": "item"}).drop(columns=["_fee", "_key"])
+
+
+def acct_noon_com(fin, d_from=None, d_to=None, orders=None, channel="all", vat=1.0):
+    """عمولة وتوصيل كل SKU في نون من دفتر المالية الفعلي — بنفس منطق تاب COM_API / تاب المبيعات (شوف _noon_items).
+    المتوسط على الفترة المختارة: عمولة % = مجموع العمولة ÷ مجموع Net Proceeds، توصيل/وحدة = مجموع التوصيل ÷ القطع المكتملة.
+    channel: all / FBN (تخزين نون) / أي حاجة تانية = عادي FBB. الأصناف الناقصة (من غير توصيل) مش بتدخل الحساب (attrs['incomplete'])."""
+    import pandas as pd
+    it = _noon_items(fin, orders)
+    if it.empty:
+        return pd.DataFrame()
+    if d_from or d_to:
+        d = pd.to_datetime(it["tdate"], errors="coerce").dt.date
+        keep = pd.Series(True, index=it.index)
+        if d_from:
+            keep &= d >= d_from
+        if d_to:
+            keep &= d <= d_to
+        it = it[keep]
+    incomplete = int((~it["complete"]).sum())
+    it = it[it["complete"]]
+    unknown = 0
+    if channel != "all":
+        if orders is None or orders.empty or "is_fulfilled_by_noon" not in orders.columns or "item_nr" not in orders.columns:
+            return pd.DataFrame()
+        unknown = int(it["model"].isna().sum())
+        it = it[it["model"] == ("FBN" if channel == "FBN" else "FBB")]
+    if it.empty:
+        out = pd.DataFrame()
+        out.attrs["unknown"] = unknown
+        out.attrs["incomplete"] = incomplete
+        return out
+    it = it.assign(_one=1.0, _x=0.0)
+    g = it.groupby("SKU").agg(**{"Partner SKU": ("Partner SKU", "first"), "المنتج": ("المنتج", "first"), "قطع": ("_one", "sum"),
+                                 "مبيعات": ("net", "sum"), "عمولة": ("ref", "sum"), "توصيل": ("dlv", "sum"),
+                                 "تانية": ("_x", "sum")}).reset_index()
+    # إعانة العمولة (Order Subsidies على صف الصنف، موجبة أو سالبة) — مش دايماً بتنزل، فبنعرض حالتها لكل صنف
+    _t = fin[fin["Transaction Type"].astype(str).str.strip().str.lower().isin(["order", "order_update"])]
+    _t = _t.assign(_sku=_t["SKUs"].astype(str).str.split(",").str[0].str.strip().str.upper(), _on=_t["Order Nr"].astype(str).str.strip(),
+                   _sb=pd.to_numeric(_t["Order Subsidies including VAT"], errors="coerce").fillna(0.0))
+    _isub = _t[_t["_sku"] != ""].groupby(["_on", "_sku"])["_sb"].sum()
+    _nsk = it.groupby(["order", "SKU"])["SKU"].transform("size")
+    it = it.assign(_sub=pd.Series([float(_isub.get((o, str(k).upper()), 0.0)) for o, k in zip(it["order"], it["SKU"])], index=it.index) / _nsk)
+    it["_hs"] = (it["_sub"] != 0).astype(float)
+    _gs = it.groupby("SKU").agg(_s=("_sub", "sum"), _h=("_hs", "sum")).reset_index()
+    g = g.merge(_gs, on="SKU", how="left")
+    return acct_noon_com_finish(g, vat, unknown, incomplete)
+
+
+def acct_noon_com_finish(g, vat=1.0, unknown=0, incomplete=0):
+    """آخر مرحلة في العمولة والتوصيل: g = جدول الأصناف (SKU, Partner SKU, المنتج, قطع, مبيعات, عمولة, توصيل, تانية, _s, _h) قبل الضريبة.
+    الجزء الأول (التجميع) بيتحسب في PostgreSQL (acct_sql.noon_com) أو في بايثون (acct_noon_com)."""
+    import pandas as pd
+    if g is None or g.empty:
+        out = pd.DataFrame()
+        out.attrs["unknown"] = unknown
+        out.attrs["incomplete"] = incomplete
+        return out
+    g = g.copy()
+    if vat and vat > 1:                      # بدون الضريبة: العمولة والتوصيل ÷ 1.15 (نسبة العمولة بتبقى من سعر البيع الشامل)
+        g["عمولة"] = g["عمولة"] / vat
+        g["توصيل"] = g["توصيل"] / vat
+    g["_s"] = g["_s"].fillna(0.0)
+    g["_h"] = g["_h"].fillna(0.0)
+    g = _com_finish(g)
+    _q = g["قطع"].where(g["قطع"] != 0)
+    _v = vat if (vat and vat > 1) else 1.0
+    g["إعانة عمولة/وحدة"] = (g["_s"] / _v / _q).fillna(0.0)
+    g["عمولة بعد الإعانة/وحدة"] = g["عمولة/وحدة"] - g["إعانة عمولة/وحدة"]
+    g["عمولة % بعد الإعانة"] = (g["عمولة بعد الإعانة/وحدة"] * g["قطع"] / g["مبيعات"].where(g["مبيعات"] != 0)).fillna(0) * 100
+    g["طلبات فيها إعانة %"] = (g["_h"] / g["قطع"].where(g["قطع"] != 0) * 100).fillna(0).round(0)
+    g["حالة الإعانة"] = ["مفيش إعانة على الصنف ده" if h == 0 else ("إعانة على كل الطلبات" if p >= 95 else "إعانة على بعض الطلبات بس")
+                         for h, p in zip(g["_h"], g["طلبات فيها إعانة %"])]
+    g = g.drop(columns=["_s", "_h"])
+    g["إجمالي الرسوم بعد الإعانة/وحدة"] = g["إجمالي الرسوم/وحدة"] - g["إعانة عمولة/وحدة"]
+    if vat and vat > 1:                      # الصافي/وحدة = السعر ÷ 1.15 − الرسوم (بدون ضريبة)
+        g["صافي/وحدة بعد الرسوم"] = g["متوسط سعر البيع"].fillna(0) / vat - g["إجمالي الرسوم/وحدة"]
+    g["صافي/وحدة بعد الرسوم والإعانة"] = g["صافي/وحدة بعد الرسوم"] + g["إعانة عمولة/وحدة"]
+    g.attrs["unknown"] = unknown
+    g.attrs["incomplete"] = incomplete
+    return g
+
+
+def acct_noon_last(fin, d_from=None, d_to=None, orders=None, channel="all", vat=1.0):
+    """آخر أوردر لكل منتج في نون: سعر البيع الفعلي + العمولة + التوصيل + الإعانات اللي نزلت عليه (مش متوسط).
+    بيستخدم _noon_items (نفس منطق COM_API). الإعانة = Order Subsidies على صف الصنف (إعانة رسوم الإحالة غالباً)
+    + إعانة التوصيل على مستوى الأوردر (صف موجب من غير SKU) لو نزلت. لو لسه ماوصلتش بنكتب ⏳.
+    الأرقام (عمولة/توصيل/إعانات/صافي) ÷ vat؛ سعر البيع بيفضل سعر العميل الشامل."""
+    import pandas as pd
+    it = _noon_items(fin, orders)
+    if it.empty:
+        return pd.DataFrame()
+    if d_from or d_to:
+        d = pd.to_datetime(it["tdate"], errors="coerce").dt.date
+        keep = pd.Series(True, index=it.index)
+        if d_from:
+            keep &= d >= d_from
+        if d_to:
+            keep &= d <= d_to
+        it = it[keep]
+    it = it.assign(_cp=it["complete"].astype(bool))
+    if channel != "all":
+        if orders is None or orders.empty or "is_fulfilled_by_noon" not in orders.columns or "item_nr" not in orders.columns:
+            return pd.DataFrame()
+        it = it[it["model"] == ("FBN" if channel == "FBN" else "FBB")]
+    if it.empty:
+        return pd.DataFrame()
+    t = fin[fin["Transaction Type"].astype(str).str.strip().str.lower().isin(["order", "order_update"])].copy()
+    t["_sku"] = t["SKUs"].astype(str).str.split(",").str[0].str.strip().str.upper()
+    t["_on"] = t["Order Nr"].astype(str).str.strip()
+
+    def _n(c):
+        return pd.to_numeric(t[c], errors="coerce").fillna(0.0) if c in t.columns else 0.0
+    t["_sub"] = _n("Order Subsidies including VAT")
+    item_sub = t[(t["_sku"] != "") & (t["_sub"] != 0)].groupby(["_on", "_sku"])["_sub"].sum()
+    t["_fl"] = (_n("Fullfilment & Logistics Fees including VAT") + _n("Shipping Credits including VAT") + _n("Other Order Fees including VAT"))
+    item_fl = t[(t["_sku"] != "") & (t["Item Nr"].astype(str).str.strip() != "")].groupby(["_on", "_sku"])["_fl"].sum()
+    fee = (_n("Fullfilment & Logistics Fees including VAT") + _n("Shipping Credits including VAT")
+           + _n("Other Order Fees including VAT") + _n("Order Subsidies including VAT"))
+    og = t[(t["_sku"] == "") & (t["_on"] != "")]
+    order_credit = t.loc[og.index, "_sub"].groupby(og["_on"]).sum()          # إعانة التوصيل على مستوى الأوردر (على نفس سطر الرسم أو منفصلة)
+    og_fl = t.loc[og.index, "_fl"].groupby(og["_on"]).sum()                  # رسم التوصيل الإجمالي على مستوى الأوردر (قبل الإعانة)
+    n_sku = it.groupby(["order", "SKU"])["SKU"].transform("size")
+    n_ord = it[~it["own"]].groupby("order")["SKU"].size()
+    it = it.assign(
+        _isub=[float(item_sub.get((o, k), 0.0)) for o, k in zip(it["order"], it["SKU"])],
+        _ocr=[float(order_credit.get(o, 0.0)) for o in it["order"]])
+    it["_isub"] = it["_isub"] / n_sku
+    # التوصيل الإجمالي للصنف اللي رسمه على صفه: بدون أي إعانة (الإعانة بتنزل أحياناً على نفس السطر وأحياناً منفصلة)
+    gross = [(-float(item_fl.get((o, k), 0.0)) / float(n)) for o, k, n in zip(it["order"], it["SKU"], n_sku)]
+    it["dlv"] = [g if (own and g > 0) else d for g, own, d in zip(gross, it["own"], it["dlv"])]
+    it["_ocr"] = [(c / float(n_ord.get(o, 1))) if (not own and c != 0) else 0.0 for c, o, own in zip(it["_ocr"], it["order"], it["own"])]
+    it["dlv"] = [(-float(og_fl.get(o, 0.0)) / float(n_ord.get(o, 1))) if (not own and float(og_fl.get(o, 0.0)) < 0) else d
+                 for o, own, d in zip(it["order"], it["own"], it["dlv"])]
+    it = it.sort_values(["date", "order"])
+    it = it.sort_values(["_cp", "date", "order"])          # آخر أوردر مكتمل لو موجود، وإلا آخر أوردر ولو التوصيل لسه ماظهرش
+    last = it.groupby("SKU", as_index=False).tail(1)
+    today = pd.to_datetime(fin["Transaction Date"], errors="coerce").max()
+    return acct_noon_last_finish(last, today, vat)
+
+
+def acct_noon_last_from_sql(rows):
+    """بيحوّل صفوف acct_sql.noon_last (آخر صف لكل SKU + أرقام الأوردر) لنفس شكل `last` اللي بيطلع من بايثون:
+    نفس تعديلات التوصيل والإعانة بالظبط (التوصيل الإجمالي، إعانة الصنف، إعانة وتوصيل مستوى الأوردر)."""
+    import pandas as pd
+    r = rows.copy()
+    n = r["n_sku"].astype(float)
+    r["_isub"] = r["isub_v"] / n
+    gross = -r["ifl_v"] / n
+    dlv = r["dlv"].where(~(r["own"] & (gross > 0)), gross)
+    nord = r["n_ord"].astype(float)
+    not_own = ~r["own"]
+    r["_ocr"] = (r["ocr_v"] / nord).where(not_own & (r["ocr_v"] != 0), 0.0)
+    r["dlv"] = (-r["ogfl_v"] / nord).where(not_own & (r["ogfl_v"] < 0), dlv)
+    return r.rename(columns={"model": "model"})[["SKU", "Partner SKU", "المنتج", "order", "date", "model", "net", "ref", "dlv", "_isub", "_ocr", "_cp"]]
+
+
+def acct_noon_last_finish(last, today, vat=1.0):
+    """آخر مرحلة في «آخر أوردر»: last = آخر صف لكل SKU (بعد تعديلات التوصيل والإعانة) + today = أحدث تاريخ في الدفتر."""
+    import pandas as pd
+    last = last.assign(dlv=pd.to_numeric(last["dlv"], errors="coerce").fillna(0.0))
+    v = vat if (vat and vat > 1) else 1.0
+    out = []
+    for _, r in last.iterrows():
+        price, ref, dlv, sr, sd = float(r["net"]), float(r["ref"]), float(r["dlv"]), float(r["_isub"]), float(r["_ocr"])
+        age = (today - pd.to_datetime(r["date"], errors="coerce")).days if pd.notna(today) and pd.notna(pd.to_datetime(r["date"], errors="coerce")) else None
+        note = "⏳ التوصيل لسه ما نزلش في الدفتر" if not r["_cp"] else ""
+        if sr == 0 and sd == 0 and age is not None and age < 14 and not note:
+            note = "⏳ إعانة العمولة لسه ما نزلتش (بتنزل بعد ~10 أيام)"
+        out.append({"SKU": r["SKU"], "Partner SKU": r["Partner SKU"], "المنتج": r["المنتج"], "آخر أوردر": r["order"], "تاريخ الأوردر": r["date"],
+                    "النوع": r["model"] if isinstance(r["model"], str) else "",
+                    "سعر البيع": price, "نسبة العمولة %": (ref / v / price * 100) if price else 0.0,
+                    "عمولة": ref / v, "إعانة العمولة": sr / v, "عمولة بعد الإعانة": (ref - sr) / v,
+                    "العمولة % بعد الإعانة": ((ref - sr) / v / price * 100) if price else 0.0,
+                    "توصيل": dlv / v, "إعانة التوصيل": sd / v, "توصيل بعد الإعانة": (dlv - sd) / v,
+                    "صافي بعد الرسوم": (price - ref - dlv + sr + sd) / v, "ملاحظة": note})
+    return pd.DataFrame(out).sort_values("تاريخ الأوردر", ascending=False).reset_index(drop=True)
+
+
+def acct_ty_com(fin, d_from=None, d_to=None, delivery_per_unit=0.0):
+    """عمولة كل Barcode في تريندول من الدفتر الفعلي (Sale بس). التوصيل مش موجود في دفتر تريندول،
+    فبيتاخد من إعداد trendyol_delivery_fee (مبلغ ثابت للقطعة) لو متحط، وإلا صفر."""
+    import pandas as pd
+    if fin is None or fin.empty or "_ttype" not in fin.columns:
+        return pd.DataFrame()
+    df = _ty_prep(fin, d_from, d_to)
+    it = df[df["barcode"].astype(str).str.strip().ne("") & (df["_ttype"] == "Sale")]
+    if it.empty:
+        return pd.DataFrame()
+    it = it.assign(_one=1.0, _cm=it["_comm"].abs())
+    g = it.groupby("barcode").agg(**{"المنتج": ("description", "first"), "قطع": ("_one", "sum"), "مبيعات": ("credit", "sum"),
+                                     "عمولة": ("_cm", "sum")}).reset_index().rename(columns={"barcode": "Barcode"})
+    g["توصيل"] = g["قطع"] * abs(float(delivery_per_unit or 0.0))
+    g["تانية"] = 0.0
+    return _com_finish(g)
+
+
+def acct_noon_split(fin, orders=None, d_from=None, d_to=None):
+    """نون مقسومة FBN / FBB لكل SKU، وكل رقم مطابق للدفتر (مجموع «الصافي بعد الرسوم» = مجموع Total لصفوف order/order_update).
+    كل الأرقام شاملة الضريبة (زي الدفتر). كل صف في الدفتر بيتنسب لنوع التنفيذ:
+      • صف الصنف: النوع من is_fulfilled_by_noon في تاب الأوردرات (بالـ Item Nr أو بالأوردر)، وإلا: لو الأوردر عليه رسم من غير SKU → FBB، وإلا لو على الصف رسم توصيل → FBN.
+      • رسوم الأوردر (من غير SKU: «رسوم الشحن المباشر» + إعانتها 20%): بتتوزع بالتساوي على أصناف الأوردر (FBB أولاً لو فيه).
+      • Order Subsidies على صف الصنف = إعانة رسوم الإحالة (موجبة أو سالبة)، إلا لو = 20% من رسم التوصيل على نفس الصف فهي إعانة توصيل.
+    بيرجع: Store, SKU, Partner SKU, المنتج, النوع, مبيع, مرتجع, مبيعات (صافي), عمولة, إعانة عمولة, توصيل, إعانة توصيل, رسوم تانية, الصافي بعد الرسوم."""
+    import pandas as pd
+    if fin is None or fin.empty or "Total" not in fin.columns:
+        return pd.DataFrame()
+    t = fin[fin["Transaction Type"].astype(str).str.strip().str.lower().isin(["order", "order_update"])].copy()
+    if t.empty:
+        return pd.DataFrame()
+
+    def num(c):
+        return pd.to_numeric(t[c], errors="coerce").fillna(0.0) if c in t.columns else pd.Series(0.0, index=t.index)
+    t["_store"] = t["Store"].astype(str).str.strip() if "Store" in t.columns else ""
+    t["_on"] = t["Order Nr"].astype(str).str.strip()
+    t["_item"] = t["Item Nr"].astype(str).str.strip()
+    t["_sku"] = t["SKUs"].astype(str).str.split(",").str[0].str.strip().str.upper()
+    t["_net"], t["_ref"] = num("Net Proceeds"), num("Referral Fee including VAT")
+    t["_fl"] = num("Fullfilment & Logistics Fees including VAT") + num("Shipping Credits including VAT")
+    t["_sub"], t["_tot"] = num("Order Subsidies including VAT"), num("Total")
+    t["_oth"] = t["_tot"] - t["_net"] - t["_ref"] - t["_fl"] - t["_sub"]
+    t["_key"] = t["_store"] + "|" + t["_on"]
+    t["_date"] = pd.to_datetime(t["Transaction Date"], errors="coerce").dt.date if "Transaction Date" in t.columns else None
+    isitem = (t["_sku"] != "") & (t["_item"] != "")
+    islvl = (t["_sku"] == "") & (t["_on"] != "")
+    # نوع التنفيذ من تاب الأوردرات
+    im = om = None
+    if orders is not None and not orders.empty and "item_nr" in orders.columns and "order_nr" in orders.columns and "is_fulfilled_by_noon" in orders.columns:
+        o_ = orders.loc[:, ~orders.columns.duplicated()].copy()
+        o_["_on"] = o_["order_nr"].astype(str).str.strip()
+        o_["_item"] = o_["item_nr"].astype(str).str.strip()
+        ok = (o_["Store"].astype(str).str.strip() + "|" + o_["_on"]) if "Store" in o_.columns else o_["_on"]
+        fb = o_["is_fulfilled_by_noon"].astype(str).str.strip().str.lower().eq("true")
+        im = fb.groupby(o_["_item"]).first()
+        nun = fb.groupby(ok).nunique()
+        om = fb.groupby(ok).first()[nun == 1]
+    lvl_orders = set(t.loc[islvl & ((t["_fl"] != 0) | (t["_sub"] != 0)), "_key"])
+    ch = pd.Series("غير معروف", index=t.index, dtype=object)
+    if im is not None:
+        m1 = t["_item"].map(im)
+        m2 = t["_key"].map(om) if om is not None else pd.Series([None] * len(t), index=t.index)
+        fbv = m1.where(m1.notna(), m2)
+        known = fbv.notna()
+        ch[known] = fbv[known].map(lambda v: "FBN" if bool(v) else "FBB")
+    unk = isitem & (ch == "غير معروف")
+    ch[unk & t["_key"].isin(lvl_orders)] = "FBB"
+    ch[unk & (ch == "غير معروف") & (t["_fl"] < 0)] = "FBN"
+    t["_ch"] = ch
+    # إعانة الصنف: توصيل (20% من الرسم على نفس الصف) ولا إحالة
+    dsub = isitem & (t["_fl"] < 0) & (t["_sub"] > 0) & ((t["_sub"] - (-t["_fl"]) * 0.2).abs() < 0.02)
+    t["_dsub"] = t["_sub"].where(dsub, 0.0)
+    t["_csub"] = t["_sub"].where(~dsub, 0.0)
+    # صفوف الصنف داخل الفترة
+    inp = pd.Series(True, index=t.index)
+    if d_from:
+        inp &= t["_date"] >= d_from
+    if d_to:
+        inp &= t["_date"] <= d_to
+    it = t[isitem & inp].copy()
+    it["_sold"] = (it["_net"] > 0).astype(int)      # زي إكسيل المحاسب: أي صف موجب = قطعة اتباعت (حتى لو order_update من غير order)
+    it["_ret"] = ((it["Transaction Type"].astype(str).str.lower() == "order_update") & (it["_net"] < 0)).astype(int)
+    it["_dlv"] = -it["_fl"]
+    it["_cm"] = -it["_ref"]
+    it["_ds"] = it["_dsub"]
+    it["_cs"] = it["_csub"]
+    it["_ot"] = it["_oth"]
+    # رسوم الأوردر من غير SKU → توزيع على أصناف الأوردر (العضوية من الدفتر كله مش الفترة بس)
+    lv = t[islvl & inp & ((t["_fl"] != 0) | (t["_sub"] != 0) | (t["_oth"] != 0))]
+    parts = []
+    if not lv.empty:
+        members = t[isitem].drop_duplicates(["_key", "_item"])[["_key", "_item", "_sku", "Partner SKUs", "Title", "_ch"]]
+        agg = lv.groupby("_key").agg(_dlv=("_fl", lambda s: -s.sum()), _ds=("_sub", "sum"), _ot=("_oth", "sum"))
+        members = members[members["_key"].isin(agg.index)]
+        has_fbb = members.groupby("_key")["_ch"].transform(lambda s: (s == "FBB").any())
+        members = members[(~has_fbb) | (members["_ch"] == "FBB")]
+        n = members.groupby("_key")["_item"].transform("size")
+        for c in ("_dlv", "_ds", "_ot"):
+            members[c] = members["_key"].map(agg[c]) / n
+        members["_store"] = members["_key"].str.split("|").str[0]
+        parts = [members]
+    num_cols = ["مبيع", "مرتجع", "مبيعات (صافي)", "عمولة", "إعانة عمولة", "توصيل", "إعانة توصيل", "رسوم تانية"]
+    base = it.rename(columns={"Partner SKUs": "Partner SKU", "Title": "المنتج", "_sold": "مبيع", "_ret": "مرتجع", "_net": "مبيعات (صافي)",
+                              "_cm": "عمولة", "_cs": "إعانة عمولة", "_dlv": "توصيل", "_ds": "إعانة توصيل", "_ot": "رسوم تانية"})
+    frames = [base[["_store", "_sku", "_ch", "Partner SKU", "المنتج"] + num_cols]]
+    if parts:
+        m = parts[0].rename(columns={"Partners SKUs": "Partner SKU", "Partner SKUs": "Partner SKU", "Title": "المنتج", "_dlv": "توصيل", "_ds": "إعانة توصيل", "_ot": "رسوم تانية"})
+        for c in ("مبيع", "مرتجع", "مبيعات (صافي)", "عمولة", "إعانة عمولة"):
+            m[c] = 0.0
+        frames.append(m[["_store", "_sku", "_ch", "Partner SKU", "المنتج"] + num_cols])
+    allf = pd.concat(frames, ignore_index=True)
+    gk = ["_store", "_sku", "_ch"]
+    a = allf.groupby(gk).agg(**{"Partner SKU": ("Partner SKU", "first"), "المنتج": ("المنتج", "first"), **{c: (c, "sum") for c in num_cols}})
+    a = a.reset_index().rename(columns={"_store": "Store", "_sku": "SKU", "_ch": "النوع"})
+    unal = 0.0                                # رسوم أوردرات مالهاش أي صنف في الدفتر (مش ممكن تتنسب لمنتج)
+    if not lv.empty:
+        unal = float(lv.loc[~lv["_key"].isin(set(t.loc[isitem, "_key"])), "_tot"].sum())
+    a["الصافي بعد الرسوم"] = a["مبيعات (صافي)"] - a["عمولة"] - a["توصيل"] + a["إعانة عمولة"] + a["إعانة توصيل"] + a["رسوم تانية"]
+    a = a.sort_values("مبيع", ascending=False).reset_index(drop=True)
+    a.attrs["unallocated"] = unal
+    return a
+
+
+def acct_noon_outside(fin, d_from=None, d_to=None, pf=None, vat=1.0):
+    """رسوم وإعلانات نون اللي برا ربحية المنتجات: صفوف statement_fee (إعلانات/اشتراكات) + رسوم أوردرات مش مربوطة بصنف.
+    = (إجمالي Total لصفوف order/order_update/statement_fee في الفترة) ÷ vat − صافي كل المنتجات في pf. بترجع رقم (سالب غالباً)."""
+    import pandas as pd
+    if fin is None or fin.empty or pf is None:
+        return 0.0
+    df = fin.copy()
+    df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    t = df[df["Transaction Type"].astype(str).str.strip().str.lower().isin(["order", "order_update", "statement_fee"])]
+    tot = pd.to_numeric(t["Total"], errors="coerce").fillna(0.0).sum() / (vat if vat and vat > 1 else 1.0)
+    return float(tot - (pf["الصافي بعد الرسوم"].sum() if not pf.empty else 0.0))
+
+
+def acct_noon_statement_ads(fin, d_from=None, d_to=None, vat=1.0):
+    """إعلانات نون اللي بتتخصم من كشف الحساب (صفوف statement_fee) في الفترة، بدون الضريبة لو vat>1. بترجع رقم (سالب غالباً)."""
+    import pandas as pd
+    if fin is None or fin.empty:
+        return 0.0
+    df = fin.copy()
+    df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
+    if d_from:
+        df = df[df["_d"] >= d_from]
+    if d_to:
+        df = df[df["_d"] <= d_to]
+    t = df[df["Transaction Type"].astype(str).str.strip().str.lower() == "statement_fee"]
+    return float(pd.to_numeric(t["Total"], errors="coerce").fillna(0.0).sum() / (vat if vat and vat > 1 else 1.0))
+
+
+def _pend_norm(s):
+    return s.astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+
+
+def acct_ty_pending(fin, orders, today=None, late_days=10):
+    """أوردرات تريندول حالتها Delivered ومالهاش أي صف في دفتر المالية (orderNumber) = لسه ماظهرتش.
+    اللي اتطلب قبل أول معاملة في الدفتر مش محسوب (الدفتر مبدأش لسه). بيرجع DataFrame (attrs['ledger_start'])."""
+    import pandas as pd
+    if orders is None or orders.empty or "Order Number" not in orders.columns:
+        return pd.DataFrame()
+    today = today or datetime.now().date()
+    seen = set(_pend_norm(fin["orderNumber"])) if fin is not None and not fin.empty and "orderNumber" in fin.columns else set()
+    o = orders[orders["Order Status"].astype(str).str.strip().str.lower() == "delivered"].copy()
+    o["_on"] = _pend_norm(o["Order Number"])
+    o = o[~o["_on"].isin(seen)]
+    o["_od"] = pd.to_datetime(o["Order Date"], errors="coerce")
+    start = None
+    try:
+        start = pd.to_datetime(fin["transactionDate"], errors="coerce").min()
+        if pd.notna(start):
+            o = o[o["_od"] >= start]
+    except Exception:
+        start = None
+    o["أيام من الطلب"] = (pd.Timestamp(today) - o["_od"]).dt.days
+    o["الحالة"] = o["أيام من الطلب"].map(lambda d: "⚠️ متأخر" if d > late_days else "عادي (لسه جديد)")
+    o["Order Number"] = o["_on"]
+    o = o.sort_values("_od")
+    o.attrs["ledger_start"] = start.date() if start is not None and pd.notna(start) else None
+    return o
+
+
+def acct_amz_pending(fin, orders, today=None, late_days=14):
+    """أوردرات أمازون اتشحنت (Shipped) ومالهاش أي صف في دفتر المالية (order_id) = لسه ماظهرتش.
+    اللي اتطلب قبل أول معاملة في الدفتر مش محسوب. بيرجع DataFrame (attrs['ledger_start'])."""
+    import pandas as pd
+    if orders is None or orders.empty or "amazon-order-id" not in orders.columns:
+        return pd.DataFrame()
+    today = today or datetime.now().date()
+    seen = set(fin["order_id"].astype(str).str.strip()) if fin is not None and not fin.empty and "order_id" in fin.columns else set()
+    st_col = "item-status" if "item-status" in orders.columns else "order-status"
+    o = orders[orders[st_col].astype(str).str.strip().str.lower() == "shipped"].copy()
+    o = o[~o["amazon-order-id"].astype(str).str.strip().isin(seen)]
+    o["_pd"] = pd.to_datetime(o["purchase-date"], errors="coerce")
+    start = None
+    try:
+        start = pd.to_datetime(fin["posted"], errors="coerce").min()
+        if pd.notna(start):
+            o = o[o["_pd"] >= start]
+    except Exception:
+        start = None
+    o["أيام من الطلب"] = (pd.Timestamp(today) - o["_pd"]).dt.days
+    o["الحالة"] = o["أيام من الطلب"].map(lambda d: "⚠️ متأخر" if d > late_days else "عادي (لسه جديد)")
+    o = o.sort_values("_pd")
+    o.attrs["ledger_start"] = start.date() if start is not None and pd.notna(start) else None
+    return o
