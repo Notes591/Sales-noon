@@ -3930,6 +3930,13 @@ TAB_LOCK_LABELS = dict(TAB_LOCK_OPTIONS)
 def get_tab_lock_map():
     """يرجع {tab_key: password} لكل تاب عليه كلمة سر محفوظة (مش فاضية) | Returns
     {tab_key: password} for every tab that currently has a non-empty password."""
+    if SALES_ONLY:       # نسخة الموظفين: كلمة سر مستقلة من Secrets (SALES_PASSWORD) — مفصولة عن كلمات سر التطبيق الأساسي
+        try:
+            _sp = str(st.secrets.get("SALES_PASSWORD", "") or "").strip()
+        except Exception:
+            _sp = ""
+        if _sp:
+            return {"tab14": _sp}
     s = load_settings()
     out = {}
     for tab_key, _label in TAB_LOCK_OPTIONS:
