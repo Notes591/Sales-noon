@@ -418,6 +418,9 @@ china_img_sheet = sheets["ChinaImages"]
 contracts_sheet = sheets["Contracts"]
 settings_sheet       = sheets["Settings"]
 cancel_notif_sheet   = sheets["CancelNotifications"]
+# تحديث التكويد (Tacweed / TacweedAmazon) بقى من البلات فورم → نيون بكل أعمدة الإكسيل. False = رفع التكويد من هنا مقفول
+# (لأنه بيكتب 4 أعمدة بالموضع ويمسح الجدول، فكان هيبوّظ الأعمدة الجديدة). WarehouseStock مش متأثر.
+TACWEED_APP_UPLOAD = False
 tacweed_sheet        = sheets["Tacweed"]
 tacweed_amazon_sheet = sheets["TacweedAmazon"]
 warehouse_stock_sheet = sheets["WarehouseStock"]
@@ -3613,8 +3616,65 @@ def _pg_enabled():
     return _pg_cfg("PG_READ", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+# ══ التكويد والتكلفة من النظام الجديد (product_mapping) بدل تاب Tacweed / TacweedAmazon القديم ══
+# بترجع نفس شكل الصفوف القديم (هيدر + صفوف) فباقي البرنامج مايتغيرش. قراءة بس — مفيش أي كتابة على Neon.
+_PM_SCHEMA = "product_mapping"
+
+
+def _pm_tacweed_rows(cur, kind="noon", keys=None):
+    """kind='noon' → [SKU, Code01, Cost, Company] (نون + تريندول + سيف) · kind='amazon' → [ASIN, Code01, Cost, Company].
+    الكود = باركود الصنف الأساسي (أكبر كمية) · التكلفة = مجموع (كمية × تكلفة كل صنف) · الشركة = مجموعة الصنف الأساسي.
+    الإعلانات اللي لسه مش مربوطة بصنف (items_count = 0) بتتخطى."""
+    if kind == "amazon":
+        plats, hdr = ["Amazon"], ["ASIN", "Code01", "Cost", "Company"]
+    else:
+        plats, hdr = ["Alsaif Gallery", "Trendyol", "Noon"], ["SKU", "Code01", "Cost", "Company"]
+    S = _PM_SCHEMA
+    extra, args = "", [plats]
+    if keys:                                              # استعلام صغير لمفاتيح محددة بس (مثلاً ASINs صفحة واحدة)
+        extra, args = " AND upper(l.sku) = ANY(%s)", [plats, [str(k).strip().upper() for k in keys]]
+    cur.execute(
+        "SELECT p.name_en, l.sku, "
+        "(array_agg(it.barcode ORDER BY li.quantity DESC, li.item_id))[1], "
+        "(array_agg(it.group_name ORDER BY li.quantity DESC, li.item_id))[1], "
+        "SUM(li.quantity * it.current_cost), bool_or(it.current_cost IS NULL) "
+        "FROM " + S + ".map_101_tbl_listings l "
+        "JOIN " + S + ".map_001_tbl_platforms p ON p.platform_id = l.platform_id "
+        "JOIN " + S + ".map_103_tbl_listing_items li ON li.listing_id = l.listing_id "
+        "JOIN " + S + ".map_002_tbl_items it ON it.item_id = li.item_id "
+        "WHERE p.name_en = ANY(%s) AND COALESCE(l.sku, '') <> ''" + extra + " "
+        "GROUP BY l.listing_id, p.name_en, l.sku", tuple(args))
+    rank = {n: i for i, n in enumerate(plats)}           # آخر منصة في القايمة تكسب لو نفس الـ SKU اتكرر (نون أقوى)
+    got = sorted(cur.fetchall(), key=lambda r: rank.get(r[0], 0))
+    out = [hdr]
+    for _plat, sku, code, grp, cost, cost_missing in got:
+        sku = str(sku).replace("_x000D_", "").strip()
+        if not sku:
+            continue
+        c = "" if (cost is None or cost_missing) else ("%.4f" % float(cost)).rstrip("0").rstrip(".")
+        out.append([sku, "" if code is None else str(code).strip(), c, "" if grp is None else str(grp).strip()])
+    return out
+
+
+def _pm_rows_for(title):
+    """تاب Tacweed / TacweedAmazon بقى بيتبني من النظام الجديد (product_mapping) — مش من الشيت ولا من sheet_copy القديم."""
+    if not _pg_enabled():
+        raise RuntimeError("التكويد بقى من النظام الجديد على Neon: لازم PG_READ يكون شغال")
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15,
+                            sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        return _pm_tacweed_rows(conn.cursor(), "amazon" if title == "TacweedAmazon" else "noon")
+    finally:
+        conn.close()
+
+
 def _pg_rows(title):
     """نفس شكل get_all_values (قايمة صفوف، الأولى هيدر بأسمائه الأصلية) من جدول التاب في sheet_copy، أو None لو التاب مش موجود/في خطأ."""
+    if title in ("Tacweed", "TacweedAmazon"):
+        return _pm_rows_for(title)      # الكود والتكلفة من النظام الجديد بس (من غير رجوع للقديم)
     if not _pg_enabled():
         return None
     if _pg_sheet_only(title) or title in _SH.get("pg_dirty", {}):
@@ -4151,7 +4211,7 @@ def get_live_map(*args, **kwargs):
 
 
 
-def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False):
+def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False, ex_vat=None):
     """يعرض بلوك السعر الأساسي/التوصيل/العمولة/الصافي/الربح لصف SKU واحد في تاب المبيعات
     (بيتنادى من الـ FBN والـ FBB على حد سواء). بيعرض البلوك دايمًا حتى لو بيانات العمولة/
     التوصيل (من تاب COM) أو السعر (من LIVE/الطلبات) ناقصة لهذا الـ SKU — وبيحط صفر في
@@ -4170,6 +4230,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
                             f'💵 {"سعر البيع الأساسي" if _live_p else "سعر البيع (آخر طلب)"} <b dir="ltr">{_pr_p:,.2f}</b></span></div>',
                             unsafe_allow_html=True)
         return
+    _ev_t14 = bool(reco_noon) if ex_vat is None else bool(ex_vat)     # أمازون: العمولة والتوصيل بدون ضريبة زي نون
     com_info_t14 = com_map_t14.get(r["sku_up"])
     if com_info_t14 is None and r.get("asin"):        # أمازون: خريطة العمولة مفتاحها ASIN، وsku_up هنا هو الـ SKU التجاري (MSKU)
         com_info_t14 = com_map_t14.get(str(r["asin"]).strip().upper())
@@ -4196,7 +4257,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
                                 delivery=com_info_t14.get("delivery", 0.0) if _d is None else _d,
                                 commission_pct=com_info_t14.get("commission_pct", 0.0) if _c is None else _c)
 
-    if reco_noon:        # نون: العمولة والتوصيل بدون ضريبة 15% (دفتر نون بيعرضهم شاملينها) — شوف calc.noon_ex_vat
+    if _ev_t14:        # نون وأمازون: العمولة والتوصيل بدون ضريبة 15% (دفتر نون بيعرضهم شاملينها) — شوف calc.noon_ex_vat
         com_info_t14 = calc.noon_ex_vat(com_info_t14)
 
     offer_price_t14 = get_latest_sku_price(r, sales_dates)
@@ -4205,7 +4266,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
     if price_missing_t14:
         latest_price_t14 = 0.0
 
-    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon))
+    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=_ev_t14)
 
     # ── تكلفة الوحدة من تاب التكويد (لو مسجلة) وصافي الربح الفعلي بعدها | Unit
     #    cost from the Tacweed sheet (if recorded) and the actual net profit
@@ -4310,7 +4371,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
       with st.expander("💳 الحساب"):
         st.markdown(
             f"💳 **الصافي بعد خصم العمولة والتوصيل:** {net_fees_t14:,.2f} ريال  \n"
-            + (f"🧾 **الصافي بعد الضريبة (السعر ÷ 1.15 − العمولة − التوصيل، الاتنين بدون ضريبة):** {net_tax_t14:,.2f} ريال  \n" if reco_noon
+            + (f"🧾 **الصافي بعد الضريبة (السعر ÷ 1.15 − العمولة − التوصيل، الاتنين بدون ضريبة):** {net_tax_t14:,.2f} ريال  \n" if _ev_t14
                else f"🧾 **الصافي بعد خصم 15% ضريبة:** {net_tax_t14:,.2f} ريال  \n")
             +
             f"📦 **التكلفة | Cost:** {cost_t14:,.2f} ريال"
@@ -4377,6 +4438,8 @@ def render_tacweed_upload(key_prefix):
                              use_container_width=True, height=180)
 
                 def do_upload_tc(replace=True):
+                    if not TACWEED_APP_UPLOAD:
+                        raise RuntimeError("تحديث التكويد بقى من البلات فورم (الإكسيل ← نيون مباشرة). الرفع من هنا اتقفل عشان ما يبوّظش أعمدة الجدول.")
                     dn = now_str()
                     to_add = []
                     for _, row in df_tc.iterrows():
@@ -4572,6 +4635,8 @@ def render_tacweed_amazon_upload(key_prefix):
                              use_container_width=True, height=180)
 
                 def do_upload_tca(replace=True):
+                    if not TACWEED_APP_UPLOAD:
+                        raise RuntimeError("تحديث التكويد بقى من البلات فورم (الإكسيل ← نيون مباشرة). الرفع من هنا اتقفل عشان ما يبوّظش أعمدة الجدول.")
                     dn = now_str()
                     to_add = []
                     for _, row in df_tca.iterrows():
@@ -14184,7 +14249,7 @@ def _t14_amz_part(r, part):
                 'border-radius:6px;font-size:12px;">⚠️ مش موجود في مخزون أمازون المرفوع | Not in uploaded Amazon stock</span>',
                 unsafe_allow_html=True)
     elif part in ("box", "calc", "verdict"):
-        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part)
+        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part, ex_vat=True)
     elif part == "ads" and ent:
         with st.expander(f"📢 إعلانات ({len(ent)})"):
             st.markdown(
@@ -14974,7 +15039,7 @@ if st.session_state["nav_page"] == "tab14":
                             r_["day_prices"][d] = r_["day_prices"].get(d, []) + list(chs["FBA"]["day_prices"].get(d, []))
                     return r_
 
-                def _price_info(r_, cm, lm, noon=False):
+                def _price_info(r_, cm, lm, noon=False, ex_vat=None):
                     """(سعر البيع, بيانات العمولة/التوصيل, الصافي بعدهم) — نفس مصدر الأرقام في بلوك السعر والربح."""
                     try:
                         _off = get_latest_sku_price(r_, sales_dates)
@@ -14998,13 +15063,14 @@ if st.session_state["nav_page"] == "tab14":
                             _dd = _ci.get("delivery_" + _sf); _cc = _ci.get("commission_pct_" + _sf)
                             _ci = dict(_ci, delivery=_ci.get("delivery", 0.0) if _dd is None else _dd,
                                        commission_pct=_ci.get("commission_pct", 0.0) if _cc is None else _cc)
+                    _ev = noon if ex_vat is None else ex_vat
                     _net = None
-                    if noon and _ci:                      # نون: عمولة/توصيل بدون ضريبة 15%
+                    if _ev and _ci:                      # نون: عمولة/توصيل بدون ضريبة 15%
                         _ci = calc.noon_ex_vat(_ci)
                     if _pr is not None and _ci:
                         try:
                             # نون: الصافي بعد خصم ضريبة البيع (السعر ÷ 1.15 − العمولة − التوصيل، وهما بدون ضريبة). باقي المنصات زي ما كانت.
-                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=noon)[1 if noon else 0]
+                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=_ev)[1 if _ev else 0]
                         except Exception:
                             _net = None
                     return _pr, _ci, _net
@@ -15351,7 +15417,7 @@ if st.session_state["nav_page"] == "tab14":
                                     _rows = []
                                     for _a, _c in amz_tbl:
                                         _r = _mk_r_amz(_c)
-                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14)
+                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14, ex_vat=True)
                                         _stk = "·".join(dict.fromkeys(f"{_c[k]['stock']}" for k in ("FSAB", "FBA") if k in _c))
                                         _rows.append({"id": _a, "img": _r.get("img"), "link": calc.build_amazon_asin_link(_a), "y": _yv(_c, "FSAB") + _yv(_c, "FBA"),
                                                       "tot": _tv(_c, "FSAB") + _tv(_c, "FBA"),
