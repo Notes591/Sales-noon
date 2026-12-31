@@ -3671,10 +3671,43 @@ def _pm_rows_for(title):
         conn.close()
 
 
+def _pm_warehouse_rows():
+    """كمية مستودعنا من النظام الجديد: finance.fin_208_vw_item_costs عمود quantity_11 (آخر سنة مالية = رصيد اليوم).
+    بدل تاب WarehouseStock (جرد الإكسيل). الباركود الأساسي + الفرعية بنفس الكمية. قراءة بس."""
+    if not _pg_enabled():
+        raise RuntimeError("كمية المستودع بقت من النظام الجديد على Neon: لازم PG_READ يكون شغال")
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15,
+                            sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT main_barcode, sub_barcodes, quantity_11 FROM finance.fin_208_vw_item_costs "
+                    "WHERE fiscal_year = (SELECT MAX(fiscal_year) FROM finance.fin_208_vw_item_costs) AND quantity_11 IS NOT NULL")
+        main, subs = {}, {}
+        for mb, sb, q in cur.fetchall():
+            mb = str(mb or "").strip()
+            if not mb:
+                continue
+            main[mb] = main.get(mb, 0.0) + float(q)
+            for x in str(sb or "").replace("·", " ").split():
+                if x and x != mb:
+                    subs.setdefault(x, float(q))
+        out = [["Code", "Quantity", "Item Name", "Date Uploaded"]]
+        out += [[k, v, "", ""] for k, v in main.items()]
+        out += [[k, v, "", ""] for k, v in subs.items() if k not in main]
+        return out
+    finally:
+        conn.close()
+
+
 def _pg_rows(title):
     """نفس شكل get_all_values (قايمة صفوف، الأولى هيدر بأسمائه الأصلية) من جدول التاب في sheet_copy، أو None لو التاب مش موجود/في خطأ."""
     if title in ("Tacweed", "TacweedAmazon"):
         return _pm_rows_for(title)      # الكود والتكلفة من النظام الجديد بس (من غير رجوع للقديم)
+    if title == "WarehouseStock":
+        return _pm_warehouse_rows()     # كمية المستودع من النظام الجديد (quantity_11) بدل جرد الإكسيل
     if not _pg_enabled():
         return None
     if _pg_sheet_only(title) or title in _SH.get("pg_dirty", {}):
@@ -10333,7 +10366,7 @@ def render_upload_tab():
     elif _grp.startswith("🔎"):
         render_sku_check_tab()
     else:
-        render_warehouse_stock_upload("up")
+        st.info("🏬 كمية مستودعنا بتتقرا تلقائيًا من النظام الجديد على Neon (finance.fin_208_vw_item_costs — عمود quantity_11) — رفع الجرد اليدوي اتقفل.")
         render_china_upload("up", get_china_bundle())
         render_china_images_upload("up")
         _li = load_settings().get("china_last_import", "")
